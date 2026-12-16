@@ -81,6 +81,81 @@ function buildItems(events: TurnEvent[]): ActivityItem[] {
         target.result = payload.content;
         target.isError = Boolean(payload.is_error);
       }
+    } else if (event.kind === "tool_start") {
+      sealStream();
+      const id =
+        typeof payload.tool_call_id === "string"
+          ? payload.tool_call_id
+          : typeof payload.id === "string"
+            ? payload.id
+            : undefined;
+      const call: ToolCall = {
+        id,
+        name: String(payload.name ?? "tool"),
+        input: payload.arguments ?? payload.input ?? {},
+        status: "running",
+        updates: [],
+      };
+      items.push({ type: "tool", call });
+      if (id) byId.set(id, call);
+      lastTool = call;
+    } else if (event.kind === "tool_update") {
+      const id =
+        typeof payload.tool_call_id === "string" ? payload.tool_call_id : undefined;
+      const target = (id ? byId.get(id) : undefined) ?? lastTool;
+      if (!target) continue;
+      const update = asRecord(payload.update);
+      const text =
+        typeof update.text === "string"
+          ? update.text
+          : typeof payload.text === "string"
+            ? payload.text
+            : typeof payload.update === "string"
+              ? payload.update
+              : "";
+      if (!text) continue;
+      const existing = target.updates ?? [];
+      existing.push(text);
+      target.updates = existing;
+    } else if (event.kind === "tool_end") {
+      sealStream();
+      const id =
+        typeof payload.tool_call_id === "string" ? payload.tool_call_id : undefined;
+      const target = (id ? byId.get(id) : undefined) ?? lastTool;
+      if (!target) continue;
+      const status =
+        typeof payload.status === "string" ? payload.status : "succeeded";
+      target.status = status;
+      target.isError = status !== "succeeded";
+      if (payload.result !== undefined) target.result = payload.result;
+      else if (payload.content !== undefined) target.result = payload.content;
+    } else if (event.kind === "tool_error") {
+      sealStream();
+      const id =
+        typeof payload.tool_call_id === "string" ? payload.tool_call_id : undefined;
+      const target = (id ? byId.get(id) : undefined) ?? lastTool;
+      if (!target) continue;
+      const status = typeof payload.status === "string" ? payload.status : "failed";
+      const error = asRecord(payload.error);
+      target.status = status;
+      target.isError = true;
+      target.errorMessage = String(
+        error.message ?? payload.message ?? "工具执行失败",
+      );
+      if (payload.result !== undefined) target.result = payload.result;
+      else if (payload.content !== undefined) target.result = payload.content;
+    } else if (event.kind === "turn_end") {
+      sealStream();
+    } else if (event.kind === "text_delta") {
+      const text = typeof payload.text === "string" ? payload.text : "";
+      if (!text) continue;
+      const item = streamIndex !== null ? items[streamIndex] : undefined;
+      if (item && item.type === "text") {
+        item.text += text;
+      } else {
+        items.push({ type: "text", text, streaming: true });
+        streamIndex = items.length - 1;
+      }
     } else if (event.kind === "assistant.delta") {
       const text = typeof payload.text === "string" ? payload.text : "";
       if (!text) continue;

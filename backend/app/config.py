@@ -3,10 +3,29 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+# Canonical execution backend names exposed by the API:
+#   claude_cli     -> existing Claude Agent SDK / Claude Code runner
+#   coding_harness -> Iris's own coding agent runtime
+#   cli            -> legacy one-shot CLI runner (kept for fallbacks/tests)
+_BACKEND_ALIASES = {
+    "claude_cli": "claude_cli",
+    "claude-cli": "claude_cli",
+    "claudecli": "claude_cli",
+    "sdk": "claude_cli",
+    "coding_harness": "coding_harness",
+    "coding-harness": "coding_harness",
+    "harness": "coding_harness",
+    "cli": "cli",
+}
+
+
+def normalize_execution_backend(value: str | None) -> str:
+    return _BACKEND_ALIASES.get((value or "").strip().lower(), "cli")
 
 
 @dataclass(frozen=True)
@@ -46,11 +65,28 @@ class Settings:
     fact_min_score: float = 0.55
     memory_auto_capture: str = "session_end"
     auto_capture_max_candidates: int = 5
-    # Execution backend: "sdk" (Claude Agent SDK, interactive approvals) or
-    # "cli" (legacy one-shot stream-json runner; used by tests/fake CLI).
-    execution_backend: str = "sdk"
+    # Execution backend: "claude_cli" (Claude Agent SDK, interactive approvals),
+    # "coding_harness" (Iris's own Agent Runtime), or "cli" (legacy one-shot
+    # stream-json runner; used by tests/fake CLI). "sdk" is accepted as an alias
+    # for "claude_cli" via normalize_execution_backend().
+    execution_backend: str = "claude_cli"
     claude_cli_path: str | None = None
     approval_timeout_seconds: int = 600
+    # Coding Harness: independent provider, model, limits, and tool permissions.
+    harness_provider: str = "openai_compatible"
+    harness_base_url: str = "https://api.openai.com/v1"
+    harness_api_key: str | None = None
+    harness_model: str = "gpt-4o-mini"
+    harness_max_iterations: int = 12
+    harness_timeout_seconds: int = 1800
+    harness_max_context_chars: int = 60000
+    harness_tool_output_max_chars: int = 16000
+    harness_max_file_bytes: int = 2_000_000
+    harness_bash_timeout_seconds: int = 120
+    harness_tool_permissions: dict[str, str] = field(default_factory=dict)
+    harness_temperature: float | None = None
+    harness_max_tokens: int | None = None
+    harness_stream_usage: bool = True
 
 
 def _default_claude_command() -> list[str]:
@@ -83,6 +119,49 @@ def load_settings() -> Settings:
     def _float_env(name: str, default: float) -> float:
         value = os.environ.get(name)
         return float(value) if value else default
+
+    def _optional_int_env(name: str) -> int | None:
+        value = os.environ.get(name)
+        return int(value) if value not in (None, "") else None
+
+    def _optional_float_env(name: str) -> float | None:
+        value = os.environ.get(name)
+        return float(value) if value not in (None, "") else None
+
+    def _permissions_env() -> dict[str, str]:
+        raw = os.environ.get("IRIS_HARNESS_TOOL_PERMISSIONS", "").strip()
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("IRIS_HARNESS_TOOL_PERMISSIONS must be valid JSON") from exc
+        if not isinstance(parsed, dict) or not all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in parsed.items()
+        ):
+            raise ValueError(
+                "IRIS_HARNESS_TOOL_PERMISSIONS must be a JSON object mapping "
+                "tool names to allow/ask/deny"
+            )
+        normalized = {
+            key.strip().lower(): value.strip().lower()
+            for key, value in parsed.items()
+        }
+        known_tools = {"read", "write", "edit", "bash"}
+        valid_decisions = {"allow", "ask", "deny"}
+        for key, value in normalized.items():
+            if key not in known_tools:
+                raise ValueError(
+                    f"IRIS_HARNESS_TOOL_PERMISSIONS has unknown tool '{key}'; "
+                    f"expected one of {', '.join(sorted(known_tools))}"
+                )
+            if value not in valid_decisions:
+                raise ValueError(
+                    f"IRIS_HARNESS_TOOL_PERMISSIONS has invalid permission "
+                    f"'{value}' for '{key}'; expected allow, ask, or deny"
+                )
+        return normalized
 
     return Settings(
         data_dir=data_dir,
@@ -134,9 +213,38 @@ def load_settings() -> Settings:
         auto_capture_max_candidates=_int_env(
             "IRIS_AUTO_CAPTURE_MAX_CANDIDATES", 5
         ),
-        execution_backend=os.environ.get("IRIS_EXECUTION_BACKEND", "sdk").strip().lower(),
+        execution_backend=os.environ.get(
+            "IRIS_EXECUTION_BACKEND", "claude_cli"
+        ).strip().lower(),
         claude_cli_path=os.environ.get("IRIS_CLAUDE_CLI_PATH") or None,
         approval_timeout_seconds=_int_env("IRIS_APPROVAL_TIMEOUT_SECONDS", 600),
+        harness_provider=os.environ.get(
+            "IRIS_HARNESS_PROVIDER", "openai_compatible"
+        ).strip().lower(),
+        harness_base_url=os.environ.get(
+            "IRIS_HARNESS_BASE_URL", "https://api.openai.com/v1"
+        ).strip(),
+        harness_api_key=os.environ.get("IRIS_HARNESS_API_KEY") or None,
+        harness_model=os.environ.get(
+            "IRIS_HARNESS_MODEL", "gpt-4o-mini"
+        ).strip(),
+        harness_max_iterations=_int_env("IRIS_HARNESS_MAX_ITERATIONS", 12),
+        harness_timeout_seconds=_int_env("IRIS_HARNESS_TIMEOUT_SECONDS", 1800),
+        harness_max_context_chars=_int_env("IRIS_HARNESS_MAX_CONTEXT_CHARS", 60000),
+        harness_tool_output_max_chars=_int_env(
+            "IRIS_HARNESS_TOOL_OUTPUT_MAX_CHARS", 16000
+        ),
+        harness_max_file_bytes=_int_env("IRIS_HARNESS_MAX_FILE_BYTES", 2_000_000),
+        harness_bash_timeout_seconds=_int_env(
+            "IRIS_HARNESS_BASH_TIMEOUT_SECONDS", 120
+        ),
+        harness_tool_permissions=_permissions_env(),
+        harness_temperature=_optional_float_env("IRIS_HARNESS_TEMPERATURE"),
+        harness_max_tokens=_optional_int_env("IRIS_HARNESS_MAX_TOKENS"),
+        harness_stream_usage=(
+            os.environ.get("IRIS_HARNESS_STREAM_USAGE", "1").strip().lower()
+            not in {"0", "false", "off", "no"}
+        ),
     )
 
 

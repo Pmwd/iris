@@ -10,7 +10,8 @@ from uuid import uuid4
 
 from ..cli.adapter import build_command, normalize_event
 from ..cli.supervisor import ProcessSupervisor
-from ..config import Settings
+from ..config import Settings, normalize_execution_backend
+from ..harness.runner import CodingHarnessRunner
 from ..repository import Repository
 from ..repository_facts import FactRepository
 from ..repository_sessions import SessionRepository
@@ -53,24 +54,35 @@ class SessionManager:
         self.repo_facts = repo_facts
         self.settings = settings
         self.memory: Any = None  # set after construction to avoid a cycle
-        self.execution_backend = (
+        self.execution_backend = normalize_execution_backend(
             settings.execution_backend
-            if settings.execution_backend in {"sdk", "cli"}
-            else "cli"
         )
         self.sdk_runner: SdkTurnRunner | None = None
-        if self.execution_backend == "sdk" and approval_manager is not None:
+        self.harness_runner: CodingHarnessRunner | None = None
+        if self.execution_backend == "claude_cli" and approval_manager is not None:
             self.sdk_runner = SdkTurnRunner(
                 repo_sessions,
                 settings,
                 approval_manager,
                 on_success=self._notify_success,
             )
-        elif self.execution_backend == "sdk":
+        elif self.execution_backend == "claude_cli":
             logger.warning(
-                "execution_backend=sdk without an approval manager; using cli"
+                "execution_backend=claude_cli without an approval manager; using cli"
             )
             self.execution_backend = "cli"
+        elif self.execution_backend == "coding_harness":
+            if approval_manager is None:
+                logger.warning(
+                    "execution_backend=coding_harness without an approval manager; "
+                    "tools configured as ask will be denied"
+                )
+            self.harness_runner = CodingHarnessRunner(
+                repo_sessions,
+                settings,
+                approval_manager,
+                on_success=self._notify_success,
+            )
         self.supervisor = ProcessSupervisor()
         self._lock = threading.Lock()
         self._processes: dict[str, Any] = {}
@@ -188,6 +200,7 @@ class SessionManager:
             if (
                 profile == "execute"
                 and self.sdk_runner is None
+                and self.harness_runner is None
                 and not (project and project.get("allowed_tools"))
             ):
                 raise TurnError(
@@ -303,6 +316,31 @@ class SessionManager:
                     "user_message": user_message,
                 }
 
+            if self.harness_runner is not None:
+                self.harness_runner.start(
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    workspace=workspace,
+                    prompt=pack.prompt,
+                    profile=profile,
+                    role_instruction=role.system_instruction,
+                    mode=mode,
+                    cli_session_id=cli_session_id,
+                    raw_log_path=raw_log_path,
+                )
+                logger.info(
+                    "turn.started turn_id=%s session_id=%s role=%s profile=%s mode=%s backend=coding_harness",
+                    turn_id,
+                    session_id,
+                    role.id,
+                    profile,
+                    mode,
+                )
+                return {
+                    "turn": self.repo_sessions.get_turn(turn_id) or turn,
+                    "user_message": user_message,
+                }
+
             command = build_command(
                 self.settings,
                 cli_session_id,
@@ -347,7 +385,8 @@ class SessionManager:
             raise TurnError("turn is not active", 409)
 
         if self.sdk_runner is not None and (
-            self.sdk_runner.is_active(turn_id) or self.execution_backend == "sdk"
+            self.sdk_runner.is_active(turn_id)
+            or self.execution_backend == "claude_cli"
         ):
             with self._lock:
                 self._cancel_reasons[turn_id] = "user"
@@ -363,6 +402,28 @@ class SessionManager:
                     add_result_message=False,
                 )
             logger.info("turn.cancel_requested turn_id=%s backend=sdk", turn_id)
+            return self.repo_sessions.get_turn(turn_id) or turn
+
+        if self.harness_runner is not None and (
+            self.harness_runner.is_active(turn_id)
+            or self.execution_backend == "coding_harness"
+        ):
+            with self._lock:
+                self._cancel_reasons[turn_id] = "user"
+                self.repo_sessions.set_turn_canceling(turn_id)
+            canceled = self.harness_runner.cancel(turn_id)
+            if not canceled:
+                self.repo_sessions.finish_turn(
+                    turn_id,
+                    turn["session_id"],
+                    "canceled",
+                    error_type="canceled",
+                    error_message="Turn was canceled by the user.",
+                    add_result_message=False,
+                )
+            logger.info(
+                "turn.cancel_requested turn_id=%s backend=coding_harness", turn_id
+            )
             return self.repo_sessions.get_turn(turn_id) or turn
 
         with self._lock:
@@ -399,6 +460,8 @@ class SessionManager:
             thread.join(timeout=3)
         if self.sdk_runner is not None:
             self.sdk_runner.shutdown()
+        if self.harness_runner is not None:
+            self.harness_runner.shutdown()
         self.supervisor.close()
 
     def reconcile_interrupted_turns(self) -> int:

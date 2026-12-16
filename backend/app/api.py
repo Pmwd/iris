@@ -11,7 +11,7 @@ from .api_metrics import router as metrics_router
 from .api_processes import router as processes_router
 from .api_sessions import router as sessions_router
 from .api_workspaces import router as workspaces_router
-from .config import Settings, resolve_claude_executable
+from .config import Settings, normalize_execution_backend, resolve_claude_executable
 from .maintenance import backup_database, list_backups as list_backup_files
 from .repository import Repository
 from .roles import list_roles
@@ -56,9 +56,25 @@ async def health(request: Request) -> dict[str, Any]:
     result["execution_backend"] = getattr(
         request.app.state.session_manager, "execution_backend", "cli"
     )
+    backend = normalize_execution_backend(settings.execution_backend)
+    result["harness"] = {
+        "provider": settings.harness_provider,
+        "base_url": settings.harness_base_url,
+        "model": settings.harness_model,
+        "max_iterations": settings.harness_max_iterations,
+        "timeout_seconds": settings.harness_timeout_seconds,
+        "tool_permissions": settings.harness_tool_permissions,
+    }
     sdk_path = resolve_claude_executable(settings)
     result["sdk_cli_path"] = str(sdk_path) if sdk_path else None
-    if cli_info.get("installed"):
+    if backend == "coding_harness":
+        harness_ok = bool(
+            (settings.harness_provider or "").strip()
+            and (settings.harness_base_url or "").strip()
+            and (settings.harness_model or "").strip()
+        )
+        result["status"] = "ok" if harness_ok else "degraded"
+    elif cli_info.get("installed"):
         result["status"] = "ok" if cli_info.get("auth_ok") is not False else "degraded"
     return result
 

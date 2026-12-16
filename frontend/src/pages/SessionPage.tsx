@@ -241,7 +241,9 @@ export function SessionPage() {
     );
   }
 
-  const approvalMode = session.execution_backend === "sdk";
+  const approvalMode =
+    session.execution_backend === "claude_cli" ||
+    session.execution_backend === "coding_harness";
   const executeAllowed =
     approvalMode || Boolean(workspace?.allowed_tools?.length);
   const disabledReason =
@@ -285,8 +287,14 @@ export function SessionPage() {
               <span>更新 {formatTime(session.updated_at)}</span>
               <span>
                 {session.cli_session_id
-                  ? `CLI ${session.cli_session_id.slice(0, 8)}`
-                  : "新 CLI 会话"}
+                  ? `${
+                      session.execution_backend === "coding_harness"
+                        ? "Harness"
+                        : "CLI"
+                    } ${session.cli_session_id.slice(0, 8)}`
+                  : session.execution_backend === "coding_harness"
+                    ? "新 Harness 会话"
+                    : "新 CLI 会话"}
               </span>
               {totalCost > 0 ? (
                 <span>累计 {formatCost(totalCost)}</span>

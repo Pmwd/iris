@@ -15,37 +15,9 @@ from ..cli.supervisor import WindowsJob
 from ..config import Settings, resolve_claude_executable
 from ..repository_sessions import SessionRepository
 from .approvals import ApprovalManager
+from .turn_events import TurnEventEmitter
 
 logger = logging.getLogger("iris.sdk")
-
-
-class TurnEventEmitter:
-    """Thread-safe event sink shared by the SDK loop and approval API thread."""
-
-    def __init__(
-        self,
-        repo: SessionRepository,
-        turn_id: str,
-        max_payload_chars: int,
-    ) -> None:
-        self.repo = repo
-        self.turn_id = turn_id
-        self.max_payload_chars = max_payload_chars
-        self._lock = threading.Lock()
-        self._seq = 0
-
-    def emit(self, kind: str, payload: Any, truncated: bool = False) -> None:
-        text = json.dumps(payload, ensure_ascii=False, default=str)
-        if len(text) > self.max_payload_chars:
-            payload = {"truncated": True, "preview": text[: self.max_payload_chars]}
-            truncated = True
-        with self._lock:
-            self._seq += 1
-            seq = self._seq
-        try:
-            self.repo.add_turn_event(self.turn_id, seq, kind, payload, truncated)
-        except Exception:
-            logger.exception("sdk.event_write_failed turn_id=%s kind=%s", self.turn_id, kind)
 
 
 def _to_json(value: Any) -> Any:

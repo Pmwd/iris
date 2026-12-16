@@ -51,7 +51,7 @@ export interface Session {
   latest_summary?: Summary | null;
   active_turn?: Turn | null;
   turn_count?: number;
-  execution_backend?: "sdk" | "cli";
+  execution_backend?: "claude_cli" | "coding_harness" | "cli";
 }
 
 export type ProcessStatus =

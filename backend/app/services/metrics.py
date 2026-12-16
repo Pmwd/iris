@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from ..config import Settings, resolve_claude_executable
+from ..config import Settings, normalize_execution_backend, resolve_claude_executable
 from ..db import Database, utcnow
 from .health import probe_cli
 
@@ -900,12 +900,25 @@ class MetricsService:
         )
         cli = probe_cli(self.settings)
         sdk_path = resolve_claude_executable(self.settings)
-        status = "ok" if db_ok and cli["installed"] and cli["auth_ok"] is not False else "degraded"
+        backend = normalize_execution_backend(self.settings.execution_backend)
+        if backend == "coding_harness":
+            harness_ok = bool(
+                (self.settings.harness_provider or "").strip()
+                and (self.settings.harness_base_url or "").strip()
+                and (self.settings.harness_model or "").strip()
+            )
+            status = "ok" if db_ok and harness_ok else "degraded"
+        else:
+            status = (
+                "ok"
+                if db_ok and cli["installed"] and cli["auth_ok"] is not False
+                else "degraded"
+            )
         result = {
             "generated_at": utcnow(),
             "status": status,
             "db_ok": db_ok,
-            "execution_backend": self.settings.execution_backend,
+            "execution_backend": backend,
             "sdk_cli_path": str(sdk_path) if sdk_path else None,
             "turns": {"active": active, "stuck": stuck},
             "queues": {
