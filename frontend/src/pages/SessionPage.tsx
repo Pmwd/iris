@@ -346,8 +346,8 @@ export function SessionPage() {
             onRemember={(message) => setRememberMessage(message)}
             emptyHint={
               <div className="chat-empty">
-                <div className="empty-illustration">◒</div>
-                <h2>开始对话</h2>
+                <div className="empty-illustration">&gt;_</div>
+                <h2>今天想做点什么？</h2>
                 <p className="muted">
                   原始消息、工具调用与执行结果都会保存。结束会话或达到阈值后自动生成摘要。
                 </p>

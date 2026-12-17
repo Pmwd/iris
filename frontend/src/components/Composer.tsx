@@ -65,52 +65,62 @@ export function Composer({
       {disabledReason ? (
         <div className="composer-disabled">{disabledReason}</div>
       ) : null}
-      <textarea
-        className="composer-input"
-        rows={3}
-        value={value}
-        placeholder={
-          role === "coding"
-            ? "描述要实现的改动、要排查的问题…（Enter 发送，Shift+Enter 换行）"
-            : "提出研究问题，或粘贴资料让 Scholar 分析…（Enter 发送，Shift+Enter 换行）"
-        }
-        onChange={(event) => onChange(event.target.value)}
-        onKeyDown={handleKeyDown}
-        disabled={Boolean(disabledReason)}
-      />
-      <div className="composer-bar">
-        <div className="composer-profiles">
-          {profiles.map((candidate) => (
-            <button
-              type="button"
-              key={candidate}
-              className={`profile-chip${candidate === profile ? " selected" : ""}`}
-              title={PROFILE_HINTS[candidate]}
-              onClick={() => onProfileChange(candidate)}
-              disabled={candidate === "execute" && !executeAllowed}
-            >
-              {PROFILE_LABELS[candidate]}
-            </button>
-          ))}
-          {role === "coding" && !executeAllowed ? (
-            <span className="composer-hint">工作区未配置 PowerShell 白名单</span>
-          ) : null}
-        </div>
-        <div className="composer-actions">
-          {active ? (
-            <button type="button" className="button danger" onClick={onStop}>
-              停止
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="button primary"
-              onClick={onSend}
-              disabled={!canSend}
-            >
-              {busy ? "发送中…" : "发送"}
-            </button>
-          )}
+      <div className="composer-card">
+        <textarea
+          className="composer-input"
+          rows={2}
+          value={value}
+          placeholder={
+            role === "coding"
+              ? "描述要实现的改动、要排查的问题…（Enter 发送，Shift+Enter 换行）"
+              : "提出研究问题，或粘贴资料让 Scholar 分析…（Enter 发送，Shift+Enter 换行）"
+          }
+          onChange={(event) => onChange(event.target.value)}
+          onKeyDown={handleKeyDown}
+          disabled={Boolean(disabledReason)}
+        />
+        <div className="composer-bar">
+          <div className="composer-profiles">
+            {profiles.map((candidate) => (
+              <button
+                type="button"
+                key={candidate}
+                className={`profile-chip${candidate === profile ? " selected" : ""}`}
+                title={PROFILE_HINTS[candidate]}
+                onClick={() => onProfileChange(candidate)}
+                disabled={candidate === "execute" && !executeAllowed}
+              >
+                {PROFILE_LABELS[candidate]}
+              </button>
+            ))}
+            {role === "coding" && !executeAllowed ? (
+              <span className="composer-hint">工作区未配置 PowerShell 白名单</span>
+            ) : null}
+          </div>
+          <div className="composer-actions">
+            {active ? (
+              <button
+                type="button"
+                className="composer-stop"
+                onClick={onStop}
+                title="停止生成"
+                aria-label="停止生成"
+              >
+                ■
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="composer-send"
+                onClick={onSend}
+                disabled={!canSend}
+                title="发送 (Enter)"
+                aria-label="发送"
+              >
+                {busy ? "…" : "↑"}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

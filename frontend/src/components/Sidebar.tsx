@@ -3,8 +3,19 @@ import { Link, useLocation } from "react-router-dom";
 import { api } from "../api";
 import { formatTime } from "../format";
 import { ROLE_LABELS, sessionPath } from "../labels";
+import {
+  readThemeMode,
+  saveThemeMode,
+  type ThemeMode,
+} from "../theme";
 import type { RoleId, Session, Workspace } from "../types";
 import { NewSessionDialog } from "./NewSessionDialog";
+
+const THEME_OPTIONS: { mode: ThemeMode; label: string; hint: string }[] = [
+  { mode: "system", label: "系统", hint: "跟随系统浅色/深色设置" },
+  { mode: "light", label: "浅色", hint: "始终使用浅色主题" },
+  { mode: "dark", label: "深色", hint: "始终使用深色主题" },
+];
 
 function roleFromPath(pathname: string): RoleId | null {
   if (pathname.startsWith("/scholar")) return "scholar";
@@ -20,6 +31,12 @@ export function Sidebar() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [candidates, setCandidates] = useState(0);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readThemeMode());
+
+  function changeTheme(mode: ThemeMode) {
+    saveThemeMode(mode);
+    setThemeMode(mode);
+  }
 
   async function refresh() {
     try {
@@ -55,13 +72,14 @@ export function Sidebar() {
     <aside className="sidebar">
       <div className="brand-row">
         <Link className="brand" to="/coding">
-          <span className="brand-mark">◒</span>
+          <span className="brand-mark">&gt;_</span>
           <span>
             Iris
             <small>本地工作台</small>
           </span>
         </Link>
       </div>
+
 
       <div className="role-switch">
         <Link
@@ -127,6 +145,23 @@ export function Sidebar() {
         <Link className="sidebar-link" to="/workspaces">
           工作区
         </Link>
+        <div className="theme-row">
+          <span className="theme-label">主题</span>
+          <div className="theme-switch" role="group" aria-label="主题模式">
+            {THEME_OPTIONS.map((option) => (
+              <button
+                key={option.mode}
+                type="button"
+                className={`theme-option${themeMode === option.mode ? " active" : ""}`}
+                title={option.hint}
+                aria-pressed={themeMode === option.mode}
+                onClick={() => changeTheme(option.mode)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
       {dialogOpen ? (

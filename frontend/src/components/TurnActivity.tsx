@@ -247,7 +247,7 @@ export function TurnActivity({
     <div className="turn-activity">
       <button type="button" className="activity-toggle" onClick={() => void toggle()}>
         <span className={`activity-dot${live ? " pulse" : ""}`} />
-        <span>{live ? "正在运行" : "工具与过程"}</span>
+        <span>{live ? "正在执行" : "执行过程"}</span>
         {toolCount ? <span className="pill">{toolCount} 次工具调用</span> : null}
         {!live && turn.error_type ? (
           <span className="pill pill-error">{turn.error_type}</span>
