@@ -24,6 +24,12 @@ class TurnEventEmitter:
         self.max_payload_chars = max_payload_chars
         self._lock = threading.Lock()
         self._seq = 0
+        # A resumed turn (for example after a restart) continues the existing
+        # append-only event stream instead of colliding with prior seq numbers.
+        try:
+            self._seq = int(repo.max_turn_event_seq(turn_id))
+        except Exception:
+            self._seq = 0
 
     def emit(self, kind: str, payload: Any, truncated: bool = False) -> None:
         text = json.dumps(payload, ensure_ascii=False, default=str)

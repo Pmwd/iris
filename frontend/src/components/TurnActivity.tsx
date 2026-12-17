@@ -117,6 +117,14 @@ function buildItems(events: TurnEvent[]): ActivityItem[] {
       const existing = target.updates ?? [];
       existing.push(text);
       target.updates = existing;
+    } else if (event.kind === "tool_retry") {
+      const id =
+        typeof payload.tool_call_id === "string" ? payload.tool_call_id : undefined;
+      const target = (id ? byId.get(id) : undefined) ?? lastTool;
+      if (!target) continue;
+      target.status = "retry_wait";
+      const error = asRecord(payload.error);
+      if (typeof error.message === "string") target.errorMessage = error.message;
     } else if (event.kind === "tool_end") {
       sealStream();
       const id =

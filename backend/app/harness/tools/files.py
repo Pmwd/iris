@@ -264,6 +264,8 @@ def _check_version_baseline(
 # ----------------------------------------------------------------------
 class ReadTool(Tool):
     name = "read"
+    idempotent = True
+    retryable_error_codes = frozenset({"read_failed"})
     description = (
         "Read a UTF-8 text file inside the workspace. Returns the content slice "
         "and a version token. Paths are relative to the workspace root. Use "
@@ -379,6 +381,8 @@ class ReadTool(Tool):
 # ----------------------------------------------------------------------
 class WriteTool(Tool):
     name = "write"
+    idempotent = True
+    retryable_error_codes = frozenset({"write_failed"})
     description = (
         "Create a new file or overwrite an existing file inside the workspace. "
         "Paths are relative to the workspace root. Creating a new file needs no "

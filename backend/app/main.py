@@ -15,6 +15,7 @@ from .logging_setup import configure_logging
 from .repository import Repository
 from .repository_approvals import ApprovalRepository
 from .repository_facts import FactRepository
+from .repository_harness import HarnessRepository
 from .repository_sessions import SessionRepository
 from .services.approvals import ApprovalManager
 from .services.memory import MemoryManager
@@ -46,9 +47,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     session_repo = SessionRepository(database)
     fact_repo = FactRepository(database)
     approval_repo = ApprovalRepository(database)
-    reconciled = session_repo.reconcile_interrupted_turns()
+    harness_repo = HarnessRepository(database)
     approval_manager = ApprovalManager(approval_repo, settings)
     approval_manager.reconcile()
+    session_manager = SessionManager(
+        repo,
+        session_repo,
+        fact_repo,
+        settings,
+        approval_manager=approval_manager,
+        repo_harness=harness_repo,
+    )
+    reconciled = session_manager.reconcile_interrupted_turns()
     memory_manager = MemoryManager(repo, session_repo, fact_repo, settings)
     memory_manager.reconcile()
     process_manager = WorkspaceProcessManager(repo, settings)
@@ -57,13 +67,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         RollupWorker(metrics, settings.rollup_interval_seconds)
         if settings.rollup_worker_enabled
         else None
-    )
-    session_manager = SessionManager(
-        repo,
-        session_repo,
-        fact_repo,
-        settings,
-        approval_manager=approval_manager,
     )
     session_manager.memory = memory_manager
     logger.info(
@@ -91,6 +94,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.session_repo = session_repo
     app.state.fact_repo = fact_repo
     app.state.approval_repo = approval_repo
+    app.state.harness_repo = harness_repo
     app.state.approval_manager = approval_manager
     app.state.session_manager = session_manager
     app.state.memory_manager = memory_manager

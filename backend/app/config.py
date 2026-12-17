@@ -87,6 +87,14 @@ class Settings:
     harness_temperature: float | None = None
     harness_max_tokens: int | None = None
     harness_stream_usage: bool = True
+    # Coding Harness V2: context compaction, retries, concurrent tools.
+    harness_compact_threshold_ratio: float = 0.75
+    harness_provider_max_attempts: int = 2
+    harness_provider_retry_backoff_seconds: float = 0.5
+    harness_tool_max_attempts: int = 3
+    harness_tool_retry_backoff_seconds: float = 0.5
+    harness_tool_retry_max_backoff_seconds: float = 5.0
+    harness_concurrent_tools: bool = True
 
 
 def _default_claude_command() -> list[str]:
@@ -243,6 +251,26 @@ def load_settings() -> Settings:
         harness_max_tokens=_optional_int_env("IRIS_HARNESS_MAX_TOKENS"),
         harness_stream_usage=(
             os.environ.get("IRIS_HARNESS_STREAM_USAGE", "1").strip().lower()
+            not in {"0", "false", "off", "no"}
+        ),
+        harness_compact_threshold_ratio=_float_env(
+            "IRIS_HARNESS_COMPACT_THRESHOLD_RATIO", 0.75
+        ),
+        harness_provider_max_attempts=_int_env(
+            "IRIS_HARNESS_PROVIDER_MAX_ATTEMPTS", 2
+        ),
+        harness_provider_retry_backoff_seconds=_float_env(
+            "IRIS_HARNESS_PROVIDER_RETRY_BACKOFF_SECONDS", 0.5
+        ),
+        harness_tool_max_attempts=_int_env("IRIS_HARNESS_TOOL_MAX_ATTEMPTS", 3),
+        harness_tool_retry_backoff_seconds=_float_env(
+            "IRIS_HARNESS_TOOL_RETRY_BACKOFF_SECONDS", 0.5
+        ),
+        harness_tool_retry_max_backoff_seconds=_float_env(
+            "IRIS_HARNESS_TOOL_RETRY_MAX_BACKOFF_SECONDS", 5.0
+        ),
+        harness_concurrent_tools=(
+            os.environ.get("IRIS_HARNESS_CONCURRENT_TOOLS", "1").strip().lower()
             not in {"0", "false", "off", "no"}
         ),
     )

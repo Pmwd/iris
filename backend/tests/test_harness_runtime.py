@@ -510,10 +510,18 @@ def test_iteration_limit_empty_response_and_provider_errors(tmp_path: Path):
     assert outcome.status == "failed"
     assert outcome.error_type == "empty_response"
 
-    # Provider error.
-    provider = ScriptedProvider([ProviderError("server exploded", status_code=500)])
+    # Provider error: a transient error is retried once, then surfaced.
+    provider = ScriptedProvider(
+        [
+            ProviderError("server exploded", status_code=500),
+            ProviderError("server exploded", status_code=500),
+        ]
+    )
     runtime, _events, _raw, _abort, _ctx = _make_runtime(
-        tmp_path, provider, profile="read_only"
+        tmp_path,
+        provider,
+        profile="read_only",
+        settings=_settings(tmp_path, harness_provider_retry_backoff_seconds=0.0),
     )
     outcome = asyncio.run(runtime.run())
     assert outcome.status == "failed"

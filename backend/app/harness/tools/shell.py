@@ -34,6 +34,10 @@ def _shell_argv(command: str) -> list[str]:
 
 class BashTool(Tool):
     name = "bash"
+    # Shell commands are not idempotent; only a spawn failure (no process was
+    # started, so no side effect is possible) is retried by the runtime.
+    idempotent = False
+    retryable_error_codes = frozenset({"spawn_failed"})
     description = (
         "Run a shell command inside the workspace. On Windows commands run in "
         "PowerShell; on POSIX systems they run in bash. Output is streamed as "

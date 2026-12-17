@@ -1,7 +1,7 @@
 # Iris 路线图（v9 之后）
 
-> 状态：M0 T1–T9 全部通过；M1 可观测、M2 记忆 19/19、Memory 2.0、M3 系统大盘已实现；M4 14 题盲评完成（Scholar 12 / Coding 2，暂不进入编排）；已知边界：CLI 自动放行部分安全只读命令
-> 更新时间：2026-11-24  
+> 状态：M0 T1–T9 全部通过；M1 可观测、M2 记忆 19/19、Memory 2.0、M3 系统大盘已实现；M4 14 题盲评完成（Scholar 12 / Coding 2，暂不进入编排）；Coding Harness V1/V2 已实现并验收（状态机/压缩/重试/持久化/审批恢复/并发取消/追踪）；已知边界：CLI 自动放行部分安全只读命令
+> 更新时间：2026-12-17  
 > 本文件：后续方向讨论机制、可观测计划、全局系统大盘、里程碑与优先级  
 > 当前阶段：`CURRENT_PHASE.md` · 历史路线：`docs/roadmap-history.md` · 决策：`docs/decisions/` · 验收：`docs/acceptance/`
 
@@ -29,6 +29,7 @@ Iris 已经完成从“Task 工作台”到“Session 工作台 + 三层记忆 +
 | 角色 | Coding / Scholar；角色是策略层，不是独立 Agent | Mentor / Testing 移除；旧数据只读 |
 | 会话 | Session 多开；SDK 首次新 session、后续 resume；SSE 增量文本；取消 | 单进程 uvicorn；resume 失败不自动重试；非逐 token |
 | 执行 | Claude Agent SDK + 原生 `claude.exe`；streaming；cost/usage | CLI 回退保留；升级 SDK 需重跑审批验收 |
+| Coding Harness | ✅ V1 自研执行后端（Provider/Runtime/工具/权限）；✅ V2 状态机、上下文压缩、检查点恢复、审批恢复、模型/工具重试、并发工具与取消传播、执行追踪；schema v11 | 仅内置 OpenAI 兼容 Provider；单进程检查点恢复；`bash` 非幂等不自动重放；审批与守卫不是 OS 沙箱 |
 | 审批 | `can_use_tool` 挂起等待 HTTP 决策；允许一次/总是允许/拒绝；会话级规则 | 不是 OS 沙箱；规则无 UI 管理 |
 | 并发 | 同 Session 一个活动 Turn；同工作区一个活动 Coding Turn | Scholar 可并发；未做跨工作区调度 |
 | L1 原始记忆 | `messages` + `turn_events` + 完整 JSONL | DB 事件截断；原始日志会持续增长 |
@@ -38,7 +39,7 @@ Iris 已经完成从“Task 工作台”到“Session 工作台 + 三层记忆 +
 | 前端 | 三栏聊天工作台、工具卡片、审批卡片、记忆审核、工作区、运行面板、`/dashboard` | 移动端未优化；告警无外部通知 |
 | 大盘 | schema v9 `metric_rollups` + timeseries + `/dashboard` + 页内告警 | 无外部通知；记忆/存储趋势未 rollup |
 | 运行面板 | 工作区内启动/停止长驻命令、PID/退出码、日志轮询 | 记录仅内存；不经审批/沙箱；重启即停止 |
-| 质量 | 70 个后端测试、前端构建、崩溃恢复脚本、M0 T1–T9、M2 19/19、Memory 2.0 R1–R6、M3 大盘 | 部分安全只读命令由 CLI 自动放行，不经 Iris 审批 |
+| 质量 | 112 个后端测试（1 个真实模型测试默认跳过）、前端构建、崩溃恢复脚本、M0 T1–T9、M2 19/19、Memory 2.0 R1–R6、M3 大盘、Coding Harness V2 | 部分安全只读命令由 CLI 自动放行，不经 Iris 审批 |
 
 ---
 
@@ -122,6 +123,7 @@ ADR 状态：`提议 / 已采用 / 已取代 / 已放弃`。方向被放弃也�
 | **S5 工作流体验** | 长时间使用更顺手 | 基础聊天 + 工作区运行面板 | 通知、导出、会话搜索、快捷键 | 真实使用摩擦 |
 | **S6 扩展性** | 应用/多后端/桌面 | 不做 | 仅在有明确需求时评估 | 明确需求 |
 | **S7 其他领域** | Personal / Health 等 | 不做 | 不在本阶段 | 核心闭环稳定后 |
+| **S8 工程化 Coding Harness** | 长任务可靠执行、恢复与可追踪 | ✅ V1 + V2（状态机、压缩、重试、持久化、审批恢复、并发/取消、追踪） | 真实 Provider 长任务观察与成本评估 | 已完成 |
 
 ---
 
@@ -379,6 +381,7 @@ ADR 状态：`提议 / 已采用 / 已取代 / 已放弃`。方向被放弃也�
 | **Memory 2.0** | ✅ 自动候选/收件箱/聊天记住/中文混合检索/近似合并/过期确认 | `docs/acceptance/memory-2.0.md`、ADR 0010、16 条质量集 | R1–R6 真实通过；recall/precision/abstain 1.0；stale 0 | M2 |
 | **M3 全局大盘** | ✅ O2 rollups + `/dashboard` + 页内告警 | 大盘页面、组合 API、趋势图/数据表 | 一屏回答五个问题；过滤可用；构建通过 | M1 + M2 |
 | **M4 Scholar 深度** | 14 题盲评完成：Scholar 12 / Coding 2；增益集中在认知结构，暂不进入编排 | `docs/evaluation/scholar-incremental.md`；下一步人类盲评/最小多轮原型 | 人类盲评 + 真实研究任务成功率与来源质量 | Q5 有证据 |
+| **Coding Harness V1/V2** | ✅ 自研执行后端；V2 长任务可靠性（Context Compaction / Error Recovery / Tool Retry / Task Persistence / Approval Recovery / Execution Tracing） | `backend/app/harness/*`、`lifecycle.py`、`repository_harness.py`、`/api/turns/{id}/trace`、`examples/coding-harness/` | `docs/acceptance/coding-harness-v2.md`（112 passed, 1 skipped；前端构建通过） | 无 |
 | **M5 体验打磨** | 通知、搜索、导出、移动端 | 可用性改进 | 真实使用摩擦下降 | M3 |
 | **M6+ 扩展** | 应用、多后端、桌面、其他领域 | 按明确需求 | 单独 ADR | 明确需求 |
 
@@ -388,7 +391,7 @@ ADR 状态：`提议 / 已采用 / 已取代 / 已放弃`。方向被放弃也�
 
 ### 现在做
 
-1. 当前阶段收尾：Memory 2.0 已完成并验收；下一步进入 M5 体验打磨与真实使用观察。
+1. 当前阶段收尾：Coding Harness V2 已完成并验收（schema v11）；下一步进入 M5 体验打磨与真实使用观察，并用真实 Provider 观察 V2 重试/恢复/压缩的行为与成本。
 2. M4：14 题盲评已完成；下一步做固定子集的人类 1–5 盲评，再决定是否做最小多轮研究原型。
 3. 用 M3 大盘数据观察成本、失败与记忆信号，决定是否调整阈值/prompt/检索。
 4. 评估是否强制所有 shell 调用审批（PreToolUse 强制询问或自管 shell 工具）。
@@ -447,8 +450,9 @@ ADR 状态：`提议 / 已采用 / 已取代 / 已放弃`。方向被放弃也�
 ## 12. 历史与索引
 
 - v7 之前的完整路线图：`docs/roadmap-history.md`
-- 关键决策：`docs/decisions/0001`–`0007`
-- 验收记录：`docs/acceptance/phase1`–`phase4-sessions`；M0 真实矩阵见 `docs/acceptance/m0-real-cli.md`；M1 见 `docs/acceptance/m1-observability.md`；M3 见 `docs/acceptance/m3-dashboard.md`
+- 关键决策：`docs/decisions/0001`–`0011`
+- 验收记录：`docs/acceptance/phase1`–`phase4-sessions`；M0 真实矩阵见 `docs/acceptance/m0-real-cli.md`；M1 见 `docs/acceptance/m1-observability.md`；M3 见 `docs/acceptance/m3-dashboard.md`；Coding Harness V2 见 `docs/acceptance/coding-harness-v2.md`
+- Coding Harness V2 决策：`docs/decisions/0011-coding-harness-v2.md`
 - 记忆基准：`docs/evaluation/memory-benchmark.md`
 - 大盘/rollups 决策：`docs/decisions/0008-metrics-rollups-dashboard.md`
 - 评估记录：`docs/evaluation/`

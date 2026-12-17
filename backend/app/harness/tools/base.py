@@ -17,6 +17,7 @@ SUCCEEDED = "succeeded"
 FAILED = "failed"
 CANCELED = "canceled"
 DENIED = "denied"
+UNCERTAIN = "uncertain"
 
 
 class ToolError(Exception):
@@ -102,6 +103,21 @@ class ToolResult:
             error_message=message,
         )
 
+    @classmethod
+    def uncertain(
+        cls,
+        message: str = (
+            "Tool execution was interrupted; its outcome is unknown and it was "
+            "not replayed."
+        ),
+    ) -> "ToolResult":
+        return cls(
+            status=UNCERTAIN,
+            content=error_content("tool_outcome_uncertain", message),
+            error_code="tool_outcome_uncertain",
+            error_message=message,
+        )
+
     def to_error_payload(self) -> dict[str, Any]:
         return {
             "code": self.error_code or "tool_error",
@@ -133,6 +149,16 @@ class FileVersionTracker:
     def clear(self, path: Path) -> None:
         self._versions.pop(self._key(path), None)
 
+    def to_dict(self) -> dict[str, str]:
+        return dict(self._versions)
+
+    def load_dict(self, values: Any) -> None:
+        if not isinstance(values, dict):
+            return
+        for key, value in values.items():
+            if isinstance(key, str) and isinstance(value, str):
+                self._versions[key] = value
+
 
 @dataclass
 class ToolContext:
@@ -162,11 +188,18 @@ class Tool(ABC):
     Every tool exposes a JSON Schema, validates arguments before execution, and
     returns a unified ``ToolResult``. The invocation carries the tool call id,
     name, arguments, AbortSignal, and incremental update callback.
+
+    ``idempotent`` and ``retryable_error_codes`` declare whether the runtime may
+    safely retry a failed invocation. Non-idempotent tools (for example shell
+    commands) are never retried automatically unless the error proves that no
+    side effect could have happened (``spawn_failed``).
     """
 
     name: str = ""
     description: str = ""
     parameters: dict[str, Any] = {}
+    idempotent: bool = False
+    retryable_error_codes: frozenset[str] = frozenset()
 
     def schema(self) -> ToolSchema:
         return ToolSchema(

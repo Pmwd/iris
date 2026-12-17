@@ -155,6 +155,8 @@ class PermissionPolicy:
         abort_signal: AbortSignal,
         title: str | None = None,
         description: str | None = None,
+        tool_call_id: str | None = None,
+        persisted_approval: dict[str, Any] | None = None,
     ) -> PermissionOutcome:
         if abort_signal.aborted:
             return PermissionOutcome(
@@ -196,6 +198,30 @@ class PermissionPolicy:
             )
 
         # configured == "ask"
+        # Recovery: a decision persisted before a restart is honored. Pending
+        # or expired approvals are not reused; they fall through to a fresh
+        # request (with the previous row kept as audit history).
+        if persisted_approval:
+            persisted_status = persisted_approval.get("status")
+            if persisted_status == "allowed":
+                return PermissionOutcome(
+                    allowed=True,
+                    decision="allow",
+                    source="approval_recovery",
+                    approval=persisted_approval,
+                )
+            if persisted_status == "denied":
+                return PermissionOutcome(
+                    allowed=False,
+                    decision="deny",
+                    source="approval_recovery",
+                    message=str(
+                        persisted_approval.get("message")
+                        or "User denied this action."
+                    ),
+                    error_code="permission_denied",
+                    approval=persisted_approval,
+                )
         if approval_manager is None:
             return PermissionOutcome(
                 allowed=False,
@@ -218,14 +244,17 @@ class PermissionPolicy:
 
         context = SimpleNamespace(title=title, description=description)
         try:
-            result = await approval_manager.request(
-                turn_id=turn_id,
-                session_id=session_id,
-                tool_name=tool_name,
-                input_data=arguments,
-                context=context,
-                emit=emit,
-            )
+            request_kwargs: dict[str, Any] = {
+                "turn_id": turn_id,
+                "session_id": session_id,
+                "tool_name": tool_name,
+                "input_data": arguments,
+                "context": context,
+                "emit": emit,
+            }
+            if tool_call_id is not None:
+                request_kwargs["tool_call_id"] = tool_call_id
+            result = await approval_manager.request(**request_kwargs)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - fail closed on bridge errors

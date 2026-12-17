@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Settings
+from ..repository_approvals import ApprovalRepository
+from ..repository_harness import HarnessRepository
 from ..repository_sessions import SessionRepository
 from ..services.approvals import ApprovalManager
 from ..services.turn_events import TurnEventEmitter
@@ -18,8 +20,10 @@ from .context import (
     build_system_prompt,
     load_history_messages,
 )
+from .errors import classify_error
 from .events import TURN_END, AgentEvent
 from .permissions import PermissionPolicy
+from .persistence import SqliteHarnessStore
 from .provider import ModelProvider, ProviderError
 from .provider_factory import create_provider
 from .runtime import AgentRuntime, RuntimeOutcome
@@ -44,12 +48,17 @@ class CodingHarnessRunner:
         approval_manager: ApprovalManager | None = None,
         on_success: Callable[[str], None] | None = None,
         provider_factory: Callable[[Settings], ModelProvider] | None = None,
+        repo_harness: HarnessRepository | None = None,
+        repo_approvals: ApprovalRepository | None = None,
     ) -> None:
         self.repo_sessions = repo_sessions
         self.settings = settings
         self.approval_manager = approval_manager
         self.on_success = on_success
         self.provider_factory = provider_factory or create_provider
+        self.repo_harness = repo_harness or HarnessRepository(repo_sessions.db)
+        self.repo_approvals = repo_approvals or ApprovalRepository(repo_sessions.db)
+        self.store = SqliteHarnessStore(self.repo_harness, self.repo_approvals)
         self._lock = threading.Lock()
         self._handles: dict[str, dict[str, Any]] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -70,6 +79,7 @@ class CodingHarnessRunner:
         mode: str,
         cli_session_id: str,
         raw_log_path: Path,
+        resume_state: dict[str, Any] | None = None,
     ) -> None:
         handle: dict[str, Any] = {
             "loop": None,
@@ -93,6 +103,7 @@ class CodingHarnessRunner:
                 mode,
                 cli_session_id,
                 raw_log_path,
+                resume_state,
             ),
             daemon=True,
         )
@@ -163,6 +174,7 @@ class CodingHarnessRunner:
         mode: str,
         cli_session_id: str,
         raw_log_path: Path,
+        resume_state: dict[str, Any] | None = None,
     ) -> None:
         try:
             asyncio.run(
@@ -177,6 +189,7 @@ class CodingHarnessRunner:
                     mode=mode,
                     cli_session_id=cli_session_id,
                     raw_log_path=raw_log_path,
+                    resume_state=resume_state,
                 )
             )
         except Exception as exc:  # noqa: BLE001 - thread boundary
@@ -205,6 +218,10 @@ class CodingHarnessRunner:
                 error_message=str(exc)[:4000],
                 add_result_message=False,
             )
+        try:
+            self.repo_harness.delete_checkpoint(turn_id)
+        except Exception:
+            logger.exception("harness.checkpoint_delete_failed turn_id=%s", turn_id)
 
     async def _run(
         self,
@@ -219,6 +236,7 @@ class CodingHarnessRunner:
         mode: str,
         cli_session_id: str,
         raw_log_path: Path,
+        resume_state: dict[str, Any] | None = None,
     ) -> None:
         handle["loop"] = asyncio.get_running_loop()
         abort = AbortSignal()
@@ -230,6 +248,8 @@ class CodingHarnessRunner:
 
         raw_file = None
         try:
+            raw_log_path = Path(raw_log_path)
+            raw_log_path.parent.mkdir(parents=True, exist_ok=True)
             raw_file = open(raw_log_path, "a", encoding="utf-8", errors="replace")
         except OSError:
             logger.exception("harness.raw_log_open_failed turn_id=%s", turn_id)
@@ -271,23 +291,34 @@ class CodingHarnessRunner:
             provider = self.provider_factory(self.settings)
             tools = build_tools_for_profile(profile, self.settings)
             policy = PermissionPolicy(self.settings.harness_tool_permissions)
-            history = (
-                load_history_messages(self.repo_sessions, session_id, turn_id)
-                if mode == "resume"
-                else []
-            )
-            system_prompt = build_system_prompt(
-                role_instruction,
-                workspace=workspace,
-                profile=profile,
-                tool_names=list(tools.keys()),
-            )
-            turn_context = TurnContext(
-                max_chars=self.settings.harness_max_context_chars,
-                system_prompt=system_prompt,
-                user_prompt=prompt,
-                history=history,
-            )
+            if resume_state is not None:
+                saved_context = (
+                    resume_state.get("context")
+                    if isinstance(resume_state, dict)
+                    else None
+                )
+                if not isinstance(saved_context, dict):
+                    raise ValueError("checkpoint is missing serialized context")
+                turn_context = TurnContext.from_state(saved_context)
+            else:
+                history = (
+                    load_history_messages(self.repo_sessions, session_id, turn_id)
+                    if mode == "resume"
+                    else []
+                )
+                system_prompt = build_system_prompt(
+                    role_instruction,
+                    workspace=workspace,
+                    profile=profile,
+                    tool_names=list(tools.keys()),
+                )
+                turn_context = TurnContext(
+                    max_chars=self.settings.harness_max_context_chars,
+                    system_prompt=system_prompt,
+                    user_prompt=prompt,
+                    history=history,
+                    compact_threshold_ratio=self.settings.harness_compact_threshold_ratio,
+                )
             runtime = AgentRuntime(
                 provider=provider,
                 tools=tools,
@@ -302,6 +333,8 @@ class CodingHarnessRunner:
                 workspace=workspace,
                 profile=profile,
                 abort_signal=abort,
+                store=self.store,
+                resume_state=resume_state,
             )
             outcome = await self._run_runtime(handle, runtime, abort)
         except ProviderError as exc:
@@ -333,6 +366,7 @@ class CodingHarnessRunner:
                 error_type="harness_error",
                 error_message=str(exc)[:4000],
             )
+        outcome = self._with_error_class(outcome)
 
         if outcome.status == "canceled":
             if (
@@ -354,6 +388,7 @@ class CodingHarnessRunner:
             "status": outcome.status,
             "result": outcome.result_text if outcome.status == "succeeded" else None,
             "error_type": outcome.error_type,
+            "error_class": outcome.error_class,
             "error_message": outcome.error_message,
             "usage": outcome.usage,
             "iterations": outcome.iterations,
@@ -399,6 +434,12 @@ class CodingHarnessRunner:
                     logger.exception(
                         "harness.approval_cleanup_failed turn_id=%s", turn_id
                     )
+            try:
+                self.repo_harness.delete_checkpoint(turn_id)
+            except Exception:
+                logger.exception(
+                    "harness.checkpoint_delete_failed turn_id=%s", turn_id
+                )
             if raw_file is not None:
                 try:
                     raw_file.close()
@@ -472,15 +513,27 @@ class CodingHarnessRunner:
                 status="failed",
                 error_type="timeout",
                 error_message="Turn exceeded the configured time limit.",
+                error_class=classify_error("timeout"),
             )
         if reason == "shutdown" or self._shutting_down:
             return RuntimeOutcome(
                 status="interrupted",
                 error_type="service_stopped",
                 error_message="Iris stopped while the turn was active.",
+                error_class=classify_error("service_stopped"),
             )
         return RuntimeOutcome(
             status="canceled",
             error_type="canceled",
             error_message="Turn was canceled by the user.",
+            error_class=classify_error("canceled"),
         )
+
+    @staticmethod
+    def _with_error_class(outcome: RuntimeOutcome) -> RuntimeOutcome:
+        if outcome.status == "succeeded":
+            outcome.error_class = None
+            return outcome
+        if not outcome.error_class:
+            outcome.error_class = classify_error(outcome.error_type)
+        return outcome

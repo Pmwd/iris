@@ -13,11 +13,15 @@ export interface ToolCall {
 }
 
 const STATUS_LABELS: Record<string, string> = {
+  pending: "排队中",
+  awaiting_approval: "等待审批",
   running: "进行中",
+  retry_wait: "等待重试",
   succeeded: "完成",
   failed: "失败",
   canceled: "已取消",
   denied: "已拒绝",
+  uncertain: "结果未知",
 };
 
 function cardStatus(call: ToolCall): string {
@@ -29,11 +33,16 @@ function cardStatus(call: ToolCall): string {
 export function ToolCallCard({ call }: { call: ToolCall }) {
   const [open, setOpen] = useState(false);
   const status = cardStatus(call);
-  const done = status !== "running";
+  const done =
+    status !== "running" &&
+    status !== "pending" &&
+    status !== "awaiting_approval" &&
+    status !== "retry_wait";
   const failed =
     status === "failed" ||
     status === "denied" ||
     status === "canceled" ||
+    status === "uncertain" ||
     Boolean(call.isError);
   const updates = call.updates ?? [];
   return (
@@ -46,7 +55,9 @@ export function ToolCallCard({ call }: { call: ToolCall }) {
             {STATUS_LABELS[status] ?? status}
           </span>
         ) : (
-          <span className="pill pill-live">进行中</span>
+          <span className="pill pill-live">
+            {STATUS_LABELS[status] ?? "进行中"}
+          </span>
         )}
         <span className="tool-chevron">{open ? "▾" : "▸"}</span>
       </button>

@@ -210,7 +210,7 @@ def test_schema_v10_is_non_destructive(tmp_path: Path):
     finally:
         conn.close()
 
-    assert version == 10
+    assert version == Database.SCHEMA_VERSION
     for table in (
         "sessions",
         "turns",
@@ -223,6 +223,10 @@ def test_schema_v10_is_non_destructive(tmp_path: Path):
         "turn_approvals",
         "permission_rules",
         "metric_rollups",
+        "state_transitions",
+        "turn_checkpoints",
+        "turn_tool_calls",
+        "turn_model_calls",
     ):
         assert table in tables
     assert counts["projects"] == 1
@@ -290,7 +294,7 @@ def test_v10_rebuilds_legacy_facts_fts(tmp_path: Path):
         ).fetchone()[0]
     finally:
         conn.close()
-    assert version == 10
+    assert version == Database.SCHEMA_VERSION
     assert "search_text" in columns
     assert "origin" in columns
     assert "构建" in search_text

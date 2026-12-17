@@ -182,6 +182,7 @@ CREATE TABLE IF NOT EXISTS turns (
     prompt_manifest_json TEXT NOT NULL DEFAULT '{}',
     pid INTEGER,
     raw_log_path TEXT,
+    execution_backend TEXT NOT NULL DEFAULT 'claude_cli',
     started_at TEXT,
     ended_at TEXT,
     exit_code INTEGER,
@@ -316,6 +317,7 @@ CREATE TABLE IF NOT EXISTS turn_approvals (
     turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     tool_name TEXT NOT NULL,
+    tool_call_id TEXT,
     input_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL,
     decision TEXT,
@@ -359,3 +361,79 @@ CREATE TABLE IF NOT EXISTS metric_rollups (
 
 CREATE INDEX IF NOT EXISTS idx_metric_rollups_lookup
     ON metric_rollups(metric, bucket_size, dimensions_json, bucket_start);
+
+
+-- ----------------------------------------------------------------------
+-- Schema v11: Coding Harness V2 task persistence, tracing and lifecycles.
+-- ----------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS state_transitions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    from_state TEXT,
+    to_state TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_state_transitions_entity
+    ON state_transitions(entity_type, entity_id, id);
+
+CREATE TABLE IF NOT EXISTS turn_checkpoints (
+    turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+    iteration INTEGER NOT NULL DEFAULT 0,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    usage_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS turn_tool_calls (
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    tool_call_id TEXT NOT NULL,
+    seq INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL,
+    arguments_json TEXT NOT NULL DEFAULT '{}',
+    idempotency_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 1,
+    approval_id TEXT,
+    result_content TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_message TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    started_at TEXT,
+    ended_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (turn_id, tool_call_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_turn_tool_calls_turn
+    ON turn_tool_calls(turn_id, seq);
+CREATE INDEX IF NOT EXISTS idx_turn_tool_calls_status
+    ON turn_tool_calls(status);
+
+CREATE TABLE IF NOT EXISTS turn_model_calls (
+    id TEXT PRIMARY KEY,
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    iteration INTEGER NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    request_json TEXT NOT NULL DEFAULT '{}',
+    response_text TEXT NOT NULL DEFAULT '',
+    tool_calls_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL,
+    usage_json TEXT NOT NULL DEFAULT '{}',
+    error_type TEXT,
+    error_class TEXT,
+    error_message TEXT,
+    duration_ms INTEGER,
+    created_at TEXT NOT NULL,
+    completed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_turn_model_calls_turn
+    ON turn_model_calls(turn_id, created_at);

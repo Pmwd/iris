@@ -8,6 +8,9 @@ TOOL_START = "tool_start"
 TOOL_UPDATE = "tool_update"
 TOOL_END = "tool_end"
 TOOL_ERROR = "tool_error"
+TOOL_RETRY = "tool_retry"
+MODEL_RETRY = "model_retry"
+CONTEXT_COMPACTED = "context_compacted"
 TURN_END = "turn_end"
 
 AGENT_EVENT_TYPES = (
@@ -16,6 +19,9 @@ AGENT_EVENT_TYPES = (
     TOOL_UPDATE,
     TOOL_END,
     TOOL_ERROR,
+    TOOL_RETRY,
+    MODEL_RETRY,
+    CONTEXT_COMPACTED,
     TURN_END,
 )
 

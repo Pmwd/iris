@@ -1,7 +1,7 @@
 # Iris 项目概览（一页版）
 
 > 用途：对外介绍 / 演示 / 快速理解项目现状。  
-> 更新时间：2026-11-24 · 版本：v10（Session + Memory 2.0 + 双角色 + SDK 审批 + 工作区运行面板 + 系统大盘）
+> 更新时间：2026-12-17 · 版本：v11（Session + Memory 2.0 + 双角色 + SDK 审批 + 工作区运行面板 + 系统大盘 + Coding Harness V2）
 > 技术细节见 `README.md`、`CURRENT_PHASE.md`、`docs/roadmap.md`。
 
 ## 1. 一句话
@@ -51,16 +51,17 @@
 
 | 维度 | 状态 |
 |---|---|
-| 版本 | schema v10；旧 Task/Run/Note 数据只读保留 |
+| 版本 | schema v11；旧 Task/Run/Note 数据只读保留 |
 | 角色 | Coding、Scholar 两个活动角色 |
 | 会话 | 多会话；SDK 首次新 session、后续 resume；SSE 增量文本 + 工具事件 |
-| 执行与审批 | Claude Agent SDK；`can_use_tool` 对需要授权的调用逐条审批；会话级 permission rules；CLI 安全只读命令可能直接执行 |
+| 执行与审批 | 默认 Claude Agent SDK；`can_use_tool` 对需要授权的调用逐条审批；会话级 permission rules；可选 `coding_harness` 自研后端（V1 + V2 可靠性）；CLI 安全只读命令可能直接执行 |
+| Coding Harness | ✅ V2：状态机与转换审计、上下文压缩、检查点/重启恢复、审批恢复、模型/工具重试与幂等、并发工具与取消传播、`/api/turns/{id}/trace` 执行追踪 |
 | L1 原始记忆 | 消息 + 工具调用/结果 + 每 Turn 完整 JSONL |
 | L2 摘要记忆 | 阈值自动（8 Turn / 24000 字符）或会话结束；滚动累计 |
 | L3 长期事实 | 自动/手动候选 → 服务端校验/去重/近似关系 → 人工审核 → 才注入；支持有效期与取代链 |
 | 前端 | 三栏聊天工作台、工具卡片、审批卡片、记忆收件箱/审核、相关记忆、工作区、运行面板 |
 | 运行面板 | 工作区内启动/停止长驻命令、PID/退出码、实时日志（内存 + 文件） |
-| 自动化 | 70 个后端测试通过；前端构建通过；崩溃恢复脚本通过；16 条确定性记忆质量集 |
+| 自动化 | 112 个后端测试通过（1 个真实模型测试默认跳过）；前端构建通过；崩溃恢复脚本通过；16 条确定性记忆质量集 |
 | 真实 CLI | T1–T9 全部通过：核心闭环、真实网页审批、运行面板 dev server、compact 恢复；Scholar 本地 prompt 与真实摘要通过 |
 | 最小可观测 | ✅ M1 API：overview / health / errors / timeseries |
 | 记忆质量 | ✅ M2 19/19；✅ Memory 2.0：自动候选、收件箱、中文/混合召回、近似合并、过期确认、16/16 确定性质量集 |
@@ -86,6 +87,7 @@ SQLite WAL + data/session_logs/<session>/<turn>.jsonl
 ```
 
 - 没有 Redis、消息队列、微服务或向量数据库。
+- 可选 `coding_harness` 后端复用同一 Session/Turn/审批/SSE 基础设施；V2 用 SQLite 表保存状态转换、检查点、工具调用台账与模型调用追踪，不引入外部队列。
 - 单用户、本地运行；不监听公网，不保存 CLI 凭据。
 - 成本/usage 来自 CLI 报告值，不是账单。
 - 审批是应用层门禁，不是 OS 沙箱；批准的命令以当前用户身份执行。
@@ -119,7 +121,8 @@ SQLite WAL + data/session_logs/<session>/<turn>.jsonl
 
 ## 7. 质量与验证
 
-- **自动化**：`pytest backend/tests -q` → 70 个测试通过；`npm run build` 通过；`scripts/memory_eval.py` 16 条确定性查询 recall/precision/abstain 1.0、stale 0。
+- **自动化**：`pytest backend/tests -q` → 112 个测试通过（1 个跳过）；`npm run build` 通过；`scripts/memory_eval.py` 16 条确定性查询 recall/precision/abstain 1.0、stale 0。
+- **Coding Harness V2**：状态机非法转换、上下文压缩关键信息/配对/序列化、错误分类、模型/工具重试与幂等边界、重复工具调用防重放、并发工具与取消传播、重启后审批过期/决策复用/在途工具 `uncertain`/已成功结果复用均有自动化覆盖（`docs/acceptance/coding-harness-v2.md`）。
 - **Memory 2.0**：真实 SDK R1–R6 通过——自动候选、跨会话召回、中文/abstain、近似重复取代、过期确认、右侧可能相关。
 - **审批**：允许/拒绝/总是允许/超时/取消与规则匹配有单测；本机 `claude.exe` + CC Switch/DeepSeek 下真实验证过 PowerShell 审批、文件生成与 resume；T7 用无头 Edge 在真实网页完成允许一次/拒绝/总是允许/规则复用/超时。
 - **运行面板**：T8 在真实网页启动 Python dev server，验证日志、HTTP 200、停止与删除工作区后的端口/PID 清理。
@@ -144,6 +147,7 @@ SQLite WAL + data/session_logs/<session>/<turn>.jsonl
 - `valid_until` 由用户设置；过期事实不注入，但不会自动判定内容真假。
 - 旧 tasks/runs/notes 数据不迁移、不展示。
 - 大盘告警只在页面内展示，不发外部通知；rollups 只覆盖 Turn/成本/工具/拒绝；记忆/存储趋势仍用窗口聚合。
+- Coding Harness V2 重启恢复只覆盖满足条件的 `coding_harness` 活动 Turn；崩溃时在途工具标为 `uncertain` 且不自动重放；重试只针对无部分输出的瞬时模型错误与幂等/`spawn_failed` 工具；压缩摘要是有损的，状态与追踪表会随使用增长。
 
 ## 9. 下一步路线（摘要）
 
@@ -155,6 +159,7 @@ SQLite WAL + data/session_logs/<session>/<turn>.jsonl
 | **Memory 2.0** | ✅ 自动候选/收件箱/聊天记住/中文混合检索/近似合并/过期确认；R1–R6 真实通过 |
 | **M3 全局大盘** | ✅ rollups + `/dashboard`：健康、活动、成本、记忆、存储 |
 | **M4 Scholar 深度** | 14 题盲评：Scholar 12 / Coding 2；校准/反方优势明显，correctness 略低；成本 +5.5%、耗时 +10.5%；暂不进入编排 |
+| **Coding Harness V1/V2** | ✅ 自研执行后端；V2 状态机、压缩、检查点恢复、审批恢复、重试、并发/取消与执行追踪 |
 | **M5 体验** | 通知、会话搜索、导出、移动端 |
 
 完整内容见 `docs/roadmap.md`。
@@ -183,6 +188,7 @@ SQLite WAL + data/session_logs/<session>/<turn>.jsonl
 | Memory 2.0 验收 | `docs/acceptance/memory-2.0.md` |
 | 主流记忆方案调研 | `docs/evaluation/memory-landscape.md` |
 | Memory 2.0 决策 | `docs/decisions/0010-memory-2.md` |
+| Coding Harness V2 决策与验收 | `docs/decisions/0011-coding-harness-v2.md`、`docs/acceptance/coding-harness-v2.md` |
 | 真实 SDK 验收步骤 | `docs/acceptance/phase4-sessions.md` |
 | 演示截图 | `docs/assets/overview-*.png` |
 | M3 大盘验收 | `docs/acceptance/m3-dashboard.md` |

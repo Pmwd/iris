@@ -6,6 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from .db import Database, utcnow
+from .lifecycle import validate_transition
 
 MAX_INPUT_CHARS = 200_000
 WRITE_TOOLS = {"write", "edit", "multiedit", "notebookedit"}
@@ -65,31 +66,61 @@ class ApprovalRepository:
         decided_by: str | None = None,
         title: str | None = None,
         description: str | None = None,
+        tool_call_id: str | None = None,
     ) -> dict[str, Any]:
         approval_id = str(uuid4())
         now = utcnow()
+        if status == "pending":
+            validate_transition("approval", None, "pending")
+        else:
+            validate_transition("approval", "pending", status)
         decided_at = now if status != "pending" else None
-        self.db.execute(
-            """
-            INSERT INTO turn_approvals
-                (id, turn_id, session_id, tool_name, input_json, status,
-                 decision, message, decided_by, created_at, decided_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                approval_id,
-                turn_id,
-                session_id,
-                tool_name,
-                _dump_input(input_data),
-                status,
-                decision,
-                message,
-                decided_by,
-                now,
-                decided_at,
-            ),
-        )
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO turn_approvals
+                    (id, turn_id, session_id, tool_name, tool_call_id,
+                     input_json, status, decision, message, decided_by,
+                     created_at, decided_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    approval_id,
+                    turn_id,
+                    session_id,
+                    tool_name,
+                    tool_call_id,
+                    _dump_input(input_data),
+                    status,
+                    decision,
+                    message,
+                    decided_by,
+                    now,
+                    decided_at,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO state_transitions
+                    (entity_type, entity_id, from_state, to_state, reason, created_at)
+                VALUES ('approval', ?, NULL, 'pending', ?, ?)
+                """,
+                (approval_id, "created", now),
+            )
+            if status != "pending":
+                conn.execute(
+                    """
+                    INSERT INTO state_transitions
+                        (entity_type, entity_id, from_state, to_state, reason, created_at)
+                    VALUES ('approval', ?, 'pending', ?, ?, ?)
+                    """,
+                    (
+                        approval_id,
+                        status,
+                        decided_by or "auto",
+                        now,
+                    ),
+                )
         approval = self.get_approval(approval_id)
         assert approval is not None
         approval["title"] = title
@@ -113,6 +144,20 @@ class ApprovalRepository:
             (turn_id,),
         )
         return [a for a in (_approval(row) for row in rows) if a is not None]
+
+    def latest_for_tool(
+        self, turn_id: str, tool_call_id: str
+    ) -> dict[str, Any] | None:
+        row = self.db.query_one(
+            """
+            SELECT * FROM turn_approvals
+            WHERE turn_id = ? AND tool_call_id = ?
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (turn_id, tool_call_id),
+        )
+        return _approval(row)
 
     def list_pending_for_turn(self, turn_id: str) -> list[dict[str, Any]]:
         rows = self.db.query_all(
@@ -145,29 +190,62 @@ class ApprovalRepository:
         message: str = "",
         decided_by: str = "user",
     ) -> dict[str, Any] | None:
-        self.db.execute(
-            """
-            UPDATE turn_approvals
-            SET status = ?, decision = ?, message = ?, decided_by = ?,
-                decided_at = ?
-            WHERE id = ? AND status = 'pending'
-            """,
-            (status, decision, message, decided_by, utcnow(), approval_id),
-        )
+        now = utcnow()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT status FROM turn_approvals WHERE id = ?", (approval_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            current = row["status"]
+            if current != "pending":
+                return self.get_approval(approval_id)
+            validate_transition("approval", current, status)
+            conn.execute(
+                """
+                UPDATE turn_approvals
+                SET status = ?, decision = ?, message = ?, decided_by = ?,
+                    decided_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (status, decision, message, decided_by, now, approval_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO state_transitions
+                    (entity_type, entity_id, from_state, to_state, reason, created_at)
+                VALUES ('approval', ?, ?, ?, ?, ?)
+                """,
+                (approval_id, current, status, decided_by or "", now),
+            )
         return self.get_approval(approval_id)
 
     def expire_pending(self, message: str = "service_restart") -> int:
         now = utcnow()
-        result = self.db.execute(
-            """
-            UPDATE turn_approvals
-            SET status = 'expired', message = ?, decided_by = 'system',
-                decided_at = ?
-            WHERE status = 'pending'
-            """,
-            (message, now),
-        )
-        return int(result or 0)
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id FROM turn_approvals WHERE status = 'pending'"
+            ).fetchall()
+            for row in rows:
+                validate_transition("approval", "pending", "expired")
+                conn.execute(
+                    """
+                    UPDATE turn_approvals
+                    SET status = 'expired', message = ?, decided_by = 'system',
+                        decided_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (message, now, row["id"]),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO state_transitions
+                        (entity_type, entity_id, from_state, to_state, reason, created_at)
+                    VALUES ('approval', ?, 'pending', 'expired', 'system', ?)
+                    """,
+                    (row["id"], now),
+                )
+            return len(rows)
 
     # ------------------------------------------------------------------
     # Permission rules (session-scoped "always allow")

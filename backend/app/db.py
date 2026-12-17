@@ -17,7 +17,7 @@ def utcnow() -> str:
 
 
 class Database:
-    SCHEMA_VERSION = 10
+    SCHEMA_VERSION = 11
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
@@ -61,6 +61,8 @@ class Database:
                 self._migrate_v9(conn)
             if version < 10:
                 self._migrate_v10(conn)
+            if version < 11:
+                self._migrate_v11(conn)
             conn.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
         finally:
             conn.close()
@@ -240,6 +242,30 @@ class Database:
         # The v9 FTS schema indexed raw text with the default tokenizer. Rebuild
         # it with the shared pre-tokenized representation.
         conn.execute("DROP TABLE IF EXISTS facts_fts")
+        self._setup_fts(conn)
+
+    def _migrate_v11(self, conn: sqlite3.Connection) -> None:
+        """Coding Harness V2: checkpoints, tool calls, model traces, transitions."""
+        turn_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(turns)").fetchall()
+        }
+        if "execution_backend" not in turn_columns:
+            conn.execute(
+                "ALTER TABLE turns ADD COLUMN execution_backend "
+                "TEXT NOT NULL DEFAULT 'claude_cli'"
+            )
+        approval_columns = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(turn_approvals)").fetchall()
+        }
+        if "tool_call_id" not in approval_columns:
+            conn.execute(
+                "ALTER TABLE turn_approvals ADD COLUMN tool_call_id TEXT"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_turn_approvals_tool_call "
+            "ON turn_approvals(turn_id, tool_call_id)"
+        )
         self._setup_fts(conn)
 
     def _setup_fts(

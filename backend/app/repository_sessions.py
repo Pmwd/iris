@@ -6,6 +6,7 @@ from typing import Any, Iterable
 from uuid import uuid4
 
 from .db import Database, utcnow
+from .lifecycle import ACTIVE_TURN_STATES, validate_transition
 
 
 def _json_load(value: str | None, default: Any) -> Any:
@@ -32,6 +33,24 @@ def _turn(row: Any | None) -> dict[str, Any] | None:
     data["prompt_manifest"] = _json_load(data.pop("prompt_manifest_json", None), {})
     data["usage"] = _json_load(data.pop("usage_json", None), {})
     return data
+
+
+def _insert_transition(
+    conn: sqlite3.Connection,
+    entity_type: str,
+    entity_id: str,
+    from_state: str | None,
+    to_state: str,
+    reason: str = "",
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO state_transitions
+            (entity_type, entity_id, from_state, to_state, reason, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (entity_type, entity_id, from_state, to_state, reason, utcnow()),
+    )
 
 
 def _message(row: Any | None) -> dict[str, Any] | None:
@@ -107,29 +126,56 @@ class SessionRepository:
         self, session_id: str, fields: dict[str, Any]
     ) -> dict[str, Any] | None:
         allowed = {"title", "status"}
-        assignments: list[str] = []
-        params: list[Any] = []
-        for key, value in fields.items():
-            if key not in allowed or value is None:
-                continue
-            assignments.append(f"{key} = ?")
-            params.append(value)
-            if key == "status":
-                if value == "ended":
-                    assignments.append("ended_at = COALESCE(ended_at, ?)")
-                    params.append(utcnow())
-                elif value == "active":
-                    assignments.append("ended_at = NULL")
-        if not assignments:
-            return self.get_session(session_id)
-        assignments.append("updated_at = ?")
-        params.append(utcnow())
-        params.append(session_id)
-        self.db.execute(
-            f"UPDATE sessions SET {', '.join(assignments)} WHERE id = ?",
-            tuple(params),
-        )
-        return self.get_session(session_id)
+        now = utcnow()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT status FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            current_status = row["status"]
+            assignments: list[str] = []
+            params: list[Any] = []
+            new_status: str | None = None
+            for key, value in fields.items():
+                if key not in allowed or value is None:
+                    continue
+                if key == "status":
+                    new_status = str(value)
+                    if new_status == current_status:
+                        continue
+                    validate_transition("session", current_status, new_status)
+                    assignments.append("status = ?")
+                    params.append(new_status)
+                    if new_status == "ended":
+                        assignments.append("ended_at = COALESCE(ended_at, ?)")
+                        params.append(now)
+                    elif new_status == "active":
+                        assignments.append("ended_at = NULL")
+                else:
+                    assignments.append(f"{key} = ?")
+                    params.append(value)
+            if not assignments:
+                return _session(
+                    conn.execute(
+                        "SELECT * FROM sessions WHERE id = ?", (session_id,)
+                    ).fetchone()
+                )
+            assignments.append("updated_at = ?")
+            params.append(now)
+            params.append(session_id)
+            conn.execute(
+                f"UPDATE sessions SET {', '.join(assignments)} WHERE id = ?",
+                tuple(params),
+            )
+            if new_status is not None and new_status != current_status:
+                _insert_transition(
+                    conn, "session", session_id, current_status, new_status, "update"
+                )
+            updated = conn.execute(
+                "SELECT * FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            return _session(updated)
 
     def delete_session(self, session_id: str) -> bool:
         return bool(
@@ -242,6 +288,16 @@ class SessionRepository:
             )
         )
 
+    def list_active_turns(self) -> list[dict[str, Any]]:
+        rows = self.db.query_all(
+            """
+            SELECT * FROM turns
+            WHERE status IN ('starting', 'running', 'canceling')
+            ORDER BY created_at ASC
+            """
+        )
+        return [t for t in (_turn(row) for row in rows) if t is not None]
+
     def create_turn(
         self,
         *,
@@ -254,6 +310,7 @@ class SessionRepository:
         cli_session_id: str | None,
         context_manifest: dict[str, Any],
         raw_log_path: str,
+        execution_backend: str = "claude_cli",
     ) -> dict[str, Any]:
         now = utcnow()
         with self.db.transaction() as conn:
@@ -267,8 +324,8 @@ class SessionRepository:
                 INSERT INTO turns
                     (id, session_id, seq, role, project_id, status, mode,
                      permission_profile, cli_session_id, prompt_manifest_json,
-                     raw_log_path, created_at)
-                VALUES (?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?, ?)
+                     raw_log_path, execution_backend, created_at)
+                VALUES (?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     turn_id,
@@ -281,9 +338,11 @@ class SessionRepository:
                     cli_session_id,
                     json.dumps(context_manifest, ensure_ascii=False),
                     raw_log_path,
+                    execution_backend,
                     now,
                 ),
             )
+            _insert_transition(conn, "turn", turn_id, None, "starting", "created")
             conn.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?",
                 (now, session_id),
@@ -326,19 +385,57 @@ class SessionRepository:
         return [t for t in (_turn(row) for row in rows) if t is not None]
 
     def set_turn_running(self, turn_id: str, pid: int | None) -> None:
-        self.db.execute(
-            """
-            UPDATE turns
-            SET status = 'running', pid = ?, started_at = COALESCE(started_at, ?)
-            WHERE id = ?
-            """,
-            (pid, utcnow(), turn_id),
-        )
+        now = utcnow()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT status FROM turns WHERE id = ?", (turn_id,)
+            ).fetchone()
+            if row is None:
+                return
+            current = row["status"]
+            if current == "starting":
+                validate_transition("turn", current, "running")
+                conn.execute(
+                    """
+                    UPDATE turns
+                    SET status = 'running', pid = ?,
+                        started_at = COALESCE(started_at, ?)
+                    WHERE id = ?
+                    """,
+                    (pid, now, turn_id),
+                )
+                _insert_transition(conn, "turn", turn_id, current, "running", "started")
+            elif current in {"running", "canceling"}:
+                # A cancel request may win the race with thread startup; do not
+                # move a canceling turn back to running.
+                conn.execute(
+                    """
+                    UPDATE turns
+                    SET pid = ?, started_at = COALESCE(started_at, ?)
+                    WHERE id = ?
+                    """,
+                    (pid, now, turn_id),
+                )
 
     def set_turn_canceling(self, turn_id: str) -> None:
-        self.db.execute(
-            "UPDATE turns SET status = 'canceling' WHERE id = ?", (turn_id,)
-        )
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT status FROM turns WHERE id = ?", (turn_id,)
+            ).fetchone()
+            if row is None:
+                return
+            current = row["status"]
+            if current == "canceling":
+                return
+            if current not in {"starting", "running"}:
+                return
+            validate_transition("turn", current, "canceling")
+            conn.execute(
+                "UPDATE turns SET status = 'canceling' WHERE id = ?", (turn_id,)
+            )
+            _insert_transition(
+                conn, "turn", turn_id, current, "canceling", "cancel_requested"
+            )
 
     def set_turn_exit_code(self, turn_id: str, exit_code: int | None) -> None:
         self.db.execute(
@@ -363,6 +460,16 @@ class SessionRepository:
         now = utcnow()
         usage_json = json.dumps(usage, ensure_ascii=False) if usage is not None else None
         with self.db.transaction() as conn:
+            current_row = conn.execute(
+                "SELECT status FROM turns WHERE id = ?", (turn_id,)
+            ).fetchone()
+            if current_row is None:
+                return
+            current_status = current_row["status"]
+            if current_status not in ACTIVE_TURN_STATES:
+                # Terminal states are final; a racing finisher is a no-op.
+                return
+            validate_transition("turn", current_status, status)
             conn.execute(
                 """
                 UPDATE turns
@@ -389,6 +496,14 @@ class SessionRepository:
                     error_message,
                     turn_id,
                 ),
+            )
+            _insert_transition(
+                conn,
+                "turn",
+                turn_id,
+                current_status,
+                status,
+                error_type or "",
             )
             if status == "succeeded" and cli_session_id:
                 conn.execute(
@@ -423,18 +538,42 @@ class SessionRepository:
     def reconcile_interrupted_turns(self) -> int:
         now = utcnow()
         with self.db.transaction() as conn:
-            result = conn.execute(
+            rows = conn.execute(
                 """
-                UPDATE turns
-                SET status = 'interrupted',
-                    ended_at = ?,
-                    error_type = 'service_restart',
-                    error_message = 'Iris stopped while this turn was active.'
+                SELECT id, status FROM turns
                 WHERE status IN ('starting', 'running', 'canceling')
-                """,
-                (now,),
-            )
-            return result.rowcount
+                """
+            ).fetchall()
+            for row in rows:
+                current = row["status"]
+                validate_transition("turn", current, "interrupted")
+                conn.execute(
+                    """
+                    UPDATE turns
+                    SET status = 'interrupted',
+                        ended_at = ?,
+                        error_type = 'service_restart',
+                        error_message = 'Iris stopped while this turn was active.'
+                    WHERE id = ?
+                    """,
+                    (now, row["id"]),
+                )
+                _insert_transition(
+                    conn,
+                    "turn",
+                    row["id"],
+                    current,
+                    "interrupted",
+                    "service_restart",
+                )
+            return len(rows)
+
+    def max_turn_event_seq(self, turn_id: str) -> int:
+        row = self.db.query_one(
+            "SELECT COALESCE(MAX(seq), 0) AS n FROM turn_events WHERE turn_id = ?",
+            (turn_id,),
+        )
+        return int(row["n"]) if row else 0
 
     def add_turn_event(
         self,

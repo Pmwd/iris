@@ -55,6 +55,7 @@ class ApprovalManager:
         input_data: dict[str, Any],
         context: Any,
         emit: Callable[[str, Any], None],
+        tool_call_id: str | None = None,
     ) -> dict[str, Any]:
         rule = self.repo.match_rule(session_id, tool_name, input_data)
         if rule:
@@ -62,6 +63,7 @@ class ApprovalManager:
                 turn_id=turn_id,
                 session_id=session_id,
                 tool_name=tool_name,
+                tool_call_id=tool_call_id,
                 input_data=input_data,
                 status="allowed",
                 decision="always",
@@ -82,6 +84,7 @@ class ApprovalManager:
             turn_id=turn_id,
             session_id=session_id,
             tool_name=tool_name,
+            tool_call_id=tool_call_id,
             input_data=input_data,
             status="pending",
             title=title,
@@ -293,6 +296,7 @@ class ApprovalManager:
             "turn_id": approval["turn_id"],
             "session_id": approval["session_id"],
             "tool_name": approval["tool_name"],
+            "tool_call_id": approval.get("tool_call_id"),
             "input": approval.get("input") or {},
             "status": approval["status"],
             "decision": approval.get("decision"),

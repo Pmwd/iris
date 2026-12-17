@@ -11,9 +11,11 @@ from uuid import uuid4
 from ..cli.adapter import build_command, normalize_event
 from ..cli.supervisor import ProcessSupervisor
 from ..config import Settings, normalize_execution_backend
+from ..harness.context import TurnContext
 from ..harness.runner import CodingHarnessRunner
 from ..repository import Repository
 from ..repository_facts import FactRepository
+from ..repository_harness import HarnessRepository
 from ..repository_sessions import SessionRepository
 from ..roles import ROLES, get_role
 from .approvals import ApprovalManager
@@ -48,11 +50,13 @@ class SessionManager:
         repo_facts: FactRepository,
         settings: Settings,
         approval_manager: ApprovalManager | None = None,
+        repo_harness: HarnessRepository | None = None,
     ) -> None:
         self.repo_projects = repo_projects
         self.repo_sessions = repo_sessions
         self.repo_facts = repo_facts
         self.settings = settings
+        self.repo_harness = repo_harness or HarnessRepository(repo_sessions.db)
         self.memory: Any = None  # set after construction to avoid a cycle
         self.execution_backend = normalize_execution_backend(
             settings.execution_backend
@@ -82,6 +86,7 @@ class SessionManager:
                 settings,
                 approval_manager,
                 on_success=self._notify_success,
+                repo_harness=self.repo_harness,
             )
         self.supervisor = ProcessSupervisor()
         self._lock = threading.Lock()
@@ -270,6 +275,7 @@ class SessionManager:
                     cli_session_id=cli_session_id,
                     context_manifest=pack.manifest,
                     raw_log_path=str(raw_log_path),
+                    execution_backend=self.execution_backend,
                 )
             except sqlite3.IntegrityError as exc:
                 raise TurnError(
@@ -465,7 +471,130 @@ class SessionManager:
         self.supervisor.close()
 
     def reconcile_interrupted_turns(self) -> int:
-        return self.repo_sessions.reconcile_interrupted_turns()
+        """Settle turns left active by a previous process.
+
+        Coding Harness turns with a valid checkpoint and an available workspace
+        are resumed on a fresh worker thread (in-flight tool calls were already
+        settled to ``uncertain`` and will not be replayed, and decided approvals
+        are reused). Everything else is marked interrupted.
+        """
+        active = self.repo_sessions.list_active_turns()
+        handled = 0
+        for turn in active:
+            turn_id = turn["id"]
+            backend = turn.get("execution_backend") or "claude_cli"
+            if (
+                backend == "coding_harness"
+                and self.harness_runner is not None
+                and turn.get("status") in {"starting", "running"}
+                and self._resume_harness_turn(turn)
+            ):
+                handled += 1
+                continue
+
+            if backend == "coding_harness":
+                try:
+                    self.repo_harness.reconcile_tool_calls_for_turn(
+                        turn_id, resume=False
+                    )
+                except Exception:
+                    logger.exception(
+                        "harness.reconcile_tool_calls_failed turn_id=%s", turn_id
+                    )
+            self.repo_sessions.finish_turn(
+                turn_id,
+                turn["session_id"],
+                "interrupted",
+                error_type="service_restart",
+                error_message="Iris stopped while this turn was active.",
+                add_result_message=False,
+            )
+            if backend == "coding_harness":
+                try:
+                    self.repo_harness.delete_checkpoint(turn_id)
+                except Exception:
+                    logger.exception(
+                        "harness.checkpoint_delete_failed turn_id=%s", turn_id
+                    )
+            handled += 1
+        return handled
+
+    def _resolve_turn_workspace(
+        self, turn: dict[str, Any], session: dict[str, Any], role: Any
+    ) -> Path | None:
+        project_id = turn.get("project_id") or session.get("project_id")
+        if project_id:
+            project = self.repo_projects.get_project(project_id)
+            if not project or project.get("archived_at"):
+                return None
+            workspace = Path(project["workspace_path"]).expanduser().resolve()
+            if not workspace.is_dir():
+                return None
+            return workspace
+        if getattr(role, "requires_workspace", False):
+            return None
+        workspace = self._scholar_workspace
+        workspace.mkdir(parents=True, exist_ok=True)
+        return workspace
+
+    def _resume_harness_turn(self, turn: dict[str, Any]) -> bool:
+        turn_id = turn["id"]
+        session_id = turn["session_id"]
+        try:
+            checkpoint = self.repo_harness.get_checkpoint(turn_id)
+            if not checkpoint:
+                return False
+            state = checkpoint.get("state") or {}
+            if not isinstance(state, dict) or not isinstance(
+                state.get("context"), dict
+            ):
+                return False
+            session = self.repo_sessions.get_session(session_id)
+            if not session or session.get("status") != "active":
+                return False
+            role = get_role(session["role"])
+            profile = turn.get("permission_profile") or role.default_profile
+            if profile not in role.allowed_profiles:
+                return False
+            workspace = self._resolve_turn_workspace(turn, session, role)
+            if workspace is None:
+                return False
+            # Validate the checkpoint synchronously so an unusable checkpoint
+            # is settled as interrupted instead of failing asynchronously.
+            TurnContext.from_state(state["context"])
+            self.repo_harness.reconcile_tool_calls_for_turn(turn_id, resume=True)
+            raw_path = turn.get("raw_log_path")
+            raw_log_path = (
+                Path(raw_path)
+                if raw_path
+                else self.settings.data_dir
+                / "session_logs"
+                / session_id
+                / f"{turn_id}.jsonl"
+            )
+            raw_log_path.parent.mkdir(parents=True, exist_ok=True)
+            cli_session_id = turn.get("cli_session_id") or str(uuid4())
+            self.harness_runner.start(
+                turn_id=turn_id,
+                session_id=session_id,
+                workspace=workspace,
+                prompt="",
+                profile=profile,
+                role_instruction=role.system_instruction,
+                mode=turn.get("mode") or "resume",
+                cli_session_id=cli_session_id,
+                raw_log_path=raw_log_path,
+                resume_state=state,
+            )
+            logger.info(
+                "turn.resumed turn_id=%s session_id=%s backend=coding_harness",
+                turn_id,
+                session_id,
+            )
+            return True
+        except Exception:
+            logger.exception("turn.resume_failed turn_id=%s", turn_id)
+            return False
 
     # ------------------------------------------------------------------
     # Internal execution

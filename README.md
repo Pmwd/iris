@@ -1,6 +1,6 @@
 # Iris
 
-Iris 是一个本地优先的个人工作台：两个角色（**Coding / Scholar**）、Session 聊天、三层记忆，默认通过 **Claude Agent SDK** 驱动本机 Claude Code CLI，并支持交互式工具审批；也可通过配置切换到自研的 **Coding Harness** 执行后端。工作区还可以通过**运行面板**启动、查看日志和停止长驻命令（例如 dev server），`/dashboard` 提供健康、成本、记忆与存储大盘。当前版本为 **v10：Session + Memory 2.0 + SDK 审批 + 工作区运行面板 + 系统大盘 + Coding Harness**。
+Iris 是一个本地优先的个人工作台：两个角色（**Coding / Scholar**）、Session 聊天、三层记忆，默认通过 **Claude Agent SDK** 驱动本机 Claude Code CLI，并支持交互式工具审批；也可通过配置切换到自研的 **Coding Harness** 执行后端。工作区还可以通过**运行面板**启动、查看日志和停止长驻命令（例如 dev server），`/dashboard` 提供健康、成本、记忆与存储大盘。当前版本为 **v11：Session + Memory 2.0 + SDK 审批 + 工作区运行面板 + 系统大盘 + Coding Harness V2**。
 
 > 对外介绍或演示时，先看一页版概览：[`docs/overview.md`](docs/overview.md)。
 
@@ -56,6 +56,8 @@ Iris 是一个本地优先的个人工作台：两个角色（**Coding / Scholar
 
 Iris 内置一个与 Claude CLI 并存的 Coding Agent Runtime：独立的 Provider、Agent Loop、工具运行时、权限层与事件协议，复用现有 Session / Turn 持久化、审批系统、SSE 与前端。
 
+V2 在此基础上补齐长任务可靠性：**显式状态机与转换审计、检查点与进程重启恢复、审批决策恢复、模型/工具重试与退避、幂等性保护、并发工具调用与取消传播、分层上下文压缩、执行追踪 API**。设计见 `docs/decisions/0011-coding-harness-v2.md`，验收见 `docs/acceptance/coding-harness-v2.md`。
+
 ### 切换与示例
 
 - `IRIS_EXECUTION_BACKEND=coding_harness` 启用自研 Harness；默认仍为 `claude_cli`（Claude Agent SDK；旧值 `sdk` 自动归一化为 `claude_cli`），`cli` 旧 one-shot 回退保留用于测试。配置在后端启动时读取，修改后重启生效。
@@ -70,7 +72,8 @@ Iris 内置一个与 Claude CLI 并存的 Coding Agent Runtime：独立的 Provi
 | Agent Runtime | `backend/app/harness/runtime.py`、`context.py`、`abort.py`、`events.py` | `模型请求 → 工具调用 → 工具结果回填 → 继续循环`；上下文管理与裁剪、迭代/超时/上下文限制；统一 `AgentEvent` 与 `AbortSignal` |
 | 工具 | `backend/app/harness/tools/` | `read` / `write` / `edit` / `bash`，统一 `ToolInvocation`（含 `tool_call_id`、`AbortSignal`、`on_update`）与成功/失败/取消/拒绝结果 |
 | 权限 | `backend/app/harness/permissions.py` | allow / ask / deny 策略、bash 危险命令守卫；`ask` 接入现有 `ApprovalManager` 审批卡片与会话规则 |
-| Runner | `backend/app/harness/runner.py` | 每个 Turn 独立线程 + asyncio；负责持久化、取消、原始 JSONL 日志、`turn_end` 事件与崩溃兜底 |
+| Runner | `backend/app/harness/runner.py` | 每个 Turn 独立线程 + asyncio；负责持久化、取消、原始 JSONL 日志、`turn_end` 事件与崩溃兜底；从检查点恢复 |
+| 可靠性与追踪（V2） | `backend/app/lifecycle.py`、`backend/app/harness/errors.py`、`backend/app/harness/retry.py`、`backend/app/harness/persistence.py`、`backend/app/repository_harness.py` | 状态机校验与 `state_transitions` 审计；错误分类与退避；检查点、工具调用台账、模型调用追踪的 SQLite 持久化；`GET /api/turns/{id}/trace` |
 
 ### 内置工具与安全
 
@@ -92,10 +95,21 @@ Iris 内置一个与 Claude CLI 并存的 Coding Agent Runtime：独立的 Provi
 
 ### 事件、取消与限制
 
-- `AgentEvent` 类型：`text_delta`、`tool_start`、`tool_update`、`tool_end`（成功）、`tool_error`（失败/拒绝/取消）、`turn_end`。payload 顶层携带 `turn_id`，工具事件携带 `tool_call_id`；写入 `turn_events` 并通过现有 `GET /api/turns/{id}/events`、`events/stream`（SSE）与 `raw`（JSONL）提供。前端工具卡片实时显示参数、bash 增量输出与状态，审批沿用现有审批卡片。
-- 取消运行中的 Turn（`POST /api/turns/{id}/cancel` 或 UI 取消）：中止模型流与正在执行的工具，`bash` 连同子进程树一起终止，Turn 以 `canceled` 结束并保留已产生的增量文本/事件；后端关闭时活动 Turn 标记为 `interrupted`。
-- 执行限制：`IRIS_HARNESS_MAX_ITERATIONS`（超出返回 `max_iterations`）、`IRIS_HARNESS_TIMEOUT_SECONDS`（`timeout`）、`IRIS_HARNESS_MAX_CONTEXT_CHARS`（先丢弃最旧历史轮次，再把当前 Turn 最旧工具输出替换为紧凑占位，仍超限则 `context_limit_exceeded`）。
-- `resume` 时的 Harness 历史由之前成功 Turn 的用户消息与最终助手结果组成（不重放完整工具轨迹）；API Key 只保存在进程环境变量中，不写入日志、事件或健康响应。
+- `AgentEvent` 类型：`text_delta`、`tool_start`、`tool_update`、`tool_end`（成功）、`tool_error`（失败/拒绝/取消/不确定）、`tool_retry`、`model_retry`、`context_compacted`、`turn_end`。payload 顶层携带 `turn_id`，工具事件携带 `tool_call_id`；写入 `turn_events` 并通过现有 `GET /api/turns/{id}/events`、`events/stream`（SSE）与 `raw`（JSONL）提供。前端工具卡片实时显示参数、bash 增量输出与状态，审批沿用现有审批卡片。
+- 取消运行中的 Turn（`POST /api/turns/{id}/cancel` 或 UI 取消）：中止模型流与正在执行的工具，取消信号传播到并发工具任务，`bash` 连同子进程树一起终止，Turn 以 `canceled` 结束并保留已产生的增量文本/事件；后端关闭时活动 Turn 标记为 `interrupted`（可恢复的 `coding_harness` Turn 在重启后从检查点续跑）。
+- 执行限制：`IRIS_HARNESS_MAX_ITERATIONS`（超出返回 `max_iterations`）、`IRIS_HARNESS_TIMEOUT_SECONDS`（`timeout`）、`IRIS_HARNESS_MAX_CONTEXT_CHARS`（达到阈值主动压缩工具输出与旧历史，仍超限时执行紧急裁剪，最终无法容纳则 `context_limit_exceeded`）。
+- `resume` 时的 Harness 历史由之前成功 Turn 的用户消息与最终助手结果组成（不重放完整工具轨迹）；API Key 只保存在进程环境变量中，不写入日志、事件、追踪或健康响应。
+
+### V2 可靠性、压缩与追踪
+
+- **状态机**：Session / Turn / Tool Call / Approval 使用显式状态枚举与合法转换表；每次转换写入 `state_transitions`，终态不可回退，非法转换抛出 `InvalidTransition`；`canceling` 不会回到 `running`。
+- **任务持久化与重启恢复**：模型请求与工具批次之间保存 `turn_checkpoints`（压缩后的上下文、迭代次数、usage、待执行工具调用、文件版本）。启动时先校正审批，再只恢复满足条件的 `coding_harness` 活动 Turn（有效检查点、active Session、合法角色/档位/工作区）；其他活动 Turn 标为 `interrupted`（`service_restart`）。检查点损坏或上下文字符超限时安全中断而不是冒险恢复。
+- **不确定结果不重放**：崩溃时处于 `running` 或 `retry_wait` 的工具调用转为 `uncertain`，模型收到 `tool_outcome_uncertain` 错误后重新决策；已经 `succeeded` 的调用复用存储结果，不再次执行；模型后续迭代复用同一 `tool_call_id` 时同样只执行一次。
+- **审批恢复**：`turn_approvals.tool_call_id` 关联具体工具调用。启动时遗留 pending 审批标为 `expired`；恢复 Turn 时，已持久化的 `allowed` 决策直接复用（不重复弹卡），`denied` 直接回传拒绝，pending/expired 会触发新的审批请求。
+- **错误分类与重试**：`harness/errors.py` 将错误归类为 canceled / timeout / transient / config / context_limit / permission / tool / model_output / interrupted / internal。模型请求只对瞬时错误（408/409/425/429/5xx/网络）且**本次尝试尚无文本或工具输出**时重试；配置错误与已产生部分输出不重试。工具重试仅针对失败的幂等工具（`read` / `write` 声明可重试错误码）或任何工具的 `spawn_failed`；`bash` 非幂等，不会因普通失败重放。退避通过 `retry_wait` 状态持久化并可被取消打断，重试事件为 `model_retry` / `tool_retry`。
+- **并发工具调用与取消传播**：同一批的多个工具默认并发执行（`IRIS_HARNESS_CONCURRENT_TOOLS=1`），结果始终按模型调用顺序回填；共享 `AbortSignal` 会在取消时取消所有活动工具任务并清理 `bash` 进程树。
+- **上下文压缩**：`IRIS_HARNESS_COMPACT_THRESHOLD_RATIO` 达到阈值时触发主动压缩——大工具输出转为结构化摘要（保留路径、版本、退出码、错误与首尾预览），最旧历史单元压缩为摘要笔记，必要时折叠剩余旧工具输出；不拆散工具调用与结果配对，压缩报告写入 `context_compacted` 事件；压缩后的上下文随检查点序列化恢复。
+- **执行追踪**：`GET /api/turns/{turn_id}/trace` 返回 `turn`、`tool_calls`（台账与错误/审批/重试元数据）、`model_calls`（每次尝试的请求/响应/usage/错误分类/耗时）、`approvals`（含历史过期与复用决策）、`transitions`（Turn、工具调用与审批的状态转换）。追踪 JSON 有字符上限，不包含 API Key。
 
 ## 最小可观测（M1）
 
@@ -194,8 +208,8 @@ Vite 运行在 5173，并将 `/api` 代理到 8000。前端新增 `react-markdow
 ## 数据与配置
 
 - 默认数据目录：`./data/`（已 gitignore）。
-- 数据库：`data/iris.db`（SQLite WAL，schema v10，启动时非破坏性迁移旧库；v10 会回填事实指纹/检索文本并重建 `facts_fts`）。
-- 新表：`sessions`、`turns`、`messages`、`turn_events`、`session_summaries`、`facts`、`fact_extractions`、`facts_fts`、`turn_approvals`、`permission_rules`、`metric_rollups`。
+- 数据库：`data/iris.db`（SQLite WAL，schema v11，启动时非破坏性迁移旧库；v10 回填事实指纹/检索文本并重建 `facts_fts`，v11 增加 Harness V2 状态转换、检查点、工具调用与模型调用追踪表及列）。
+- 新表：`sessions`、`turns`、`messages`、`turn_events`、`session_summaries`、`facts`、`fact_extractions`、`facts_fts`、`turn_approvals`、`permission_rules`、`metric_rollups`、`state_transitions`、`turn_checkpoints`、`turn_tool_calls`、`turn_model_calls`。
 - 事实新增：`tags_json`、`origin`、`extraction_id`、`source_turn_id`、`valid_until`、`last_confirmed_at`、`superseded_by_id`、`merged_into_id`、`fingerprint`、`search_text`。
 - 旧表（`tasks`、`runs`、`run_events`、`notes`、`global_notes`、`research_*`）**只读保留，不迁移、不注入、不在新 UI 展示**；`projects` 继续作为工作区库读写。
 - 原始日志：`data/session_logs/<session_id>/<turn_id>.jsonl`（完整、不截断；SDK 后端写入 SDK 消息 JSONL，CLI 回退写入 stream-json，Coding Harness 写入 AgentEvent JSONL（含 `turn_end`）；数据库内工具事件会按 `IRIS_MAX_EVENT_PAYLOAD_CHARS` 截断供 UI 使用）。
@@ -241,6 +255,13 @@ Vite 运行在 5173，并将 `/api` 代理到 8000。前端新增 `react-markdow
 | `IRIS_HARNESS_TEMPERATURE` | — | 可选采样温度 |
 | `IRIS_HARNESS_MAX_TOKENS` | — | 可选最大输出 token |
 | `IRIS_HARNESS_STREAM_USAGE` | `1` | 是否请求流式 usage（`stream_options.include_usage`） |
+| `IRIS_HARNESS_COMPACT_THRESHOLD_RATIO` | `0.75` | 主动上下文压缩触发阈值（占 `MAX_CONTEXT_CHARS` 比例） |
+| `IRIS_HARNESS_PROVIDER_MAX_ATTEMPTS` | `2` | 单次模型请求最大尝试次数（仅瞬时错误且无部分输出时重试） |
+| `IRIS_HARNESS_PROVIDER_RETRY_BACKOFF_SECONDS` | `0.5` | 模型重试基础退避秒数（指数退避） |
+| `IRIS_HARNESS_TOOL_MAX_ATTEMPTS` | `3` | 工具调用最大尝试次数（仅幂等/安全重试场景） |
+| `IRIS_HARNESS_TOOL_RETRY_BACKOFF_SECONDS` | `0.5` | 工具重试基础退避秒数（指数退避） |
+| `IRIS_HARNESS_TOOL_RETRY_MAX_BACKOFF_SECONDS` | `5.0` | 工具重试退避上限秒数 |
+| `IRIS_HARNESS_CONCURRENT_TOOLS` | `1` | 是否并发执行同一批工具调用（`0` 关闭） |
 | `IRIS_SCHOLAR_WEB` | `0` | Scholar 是否启用 WebSearch/WebFetch；默认关闭，走本地 prompt-first |
 | `IRIS_ROLLUP_WORKER` | `1` | 是否启动指标 rollup 后台 worker（`0` 关闭） |
 | `IRIS_ROLLUP_INTERVAL_SECONDS` | 300 | rollup 刷新间隔 |
@@ -271,7 +292,7 @@ cd frontend
 npm run build
 ```
 
-98 个后端测试通过，1 个真实模型 Harness 集成测试默认跳过（按需启用，见下）。测试使用确定性的 fake CLI（CLI 回退）覆盖会话/Turn 执行、SSE 事件、多轮 resume、并发锁、取消与启动校正、原始日志、摘要阈值与失败、compact、事实提取/校验/去重/supersede/注入、作用域与角色过滤、别名召回、schema v10 非破坏迁移与旧 FTS 重建、备份与安全头；并新增 Memory 2.0：中文/混合 FTS、阈值/abstain、过期排除、聊天记住、收件箱、近似重复/冲突、合并/取代、来源确认、会话结束自动候选与 16 条确定性质量集；审批桥接测试覆盖允许/拒绝/always/超时/取消与规则匹配；运行面板测试覆盖启动/日志/停止、参数校验、归档工作区与删除时清理进程；Windows Job Object / taskkill 进程树清理测试覆盖取消与崩溃兜底的基础机制；指标测试覆盖空库、Turn/成本/工具/记忆聚合、过滤、错误隐私、rollups/timeseries、dashboard；提取作用域测试覆盖跨工作区/角色事实不进入 existing facts；Scholar Web 开关测试覆盖默认禁用与显式启用。Coding Harness 测试覆盖 Provider（OpenAI 兼容 SSE/非流式/错误/取消/配置）、配置与权限校验、四个工具的 Schema/版本并发/路径约束/原子写入/取消杀进程树、Agent Loop（工具回传、权限、迭代与上下文限制、Provider/工具异常、取消）、经 API 的后端切换与健康信息不泄漏 Key、自动调用 read/write/edit 与事件/SSE/原始日志/resume 历史、审批桥接（允许/拒绝/会话规则）、Turn 取消终止 bash 子进程树、上下文超限与配置错误。真实 SDK 验证了 T1–T9：T1–T6 核心闭环、真实网页审批（允许一次/拒绝/总是允许/规则复用/超时）、运行面板真实 dev server（启动/日志/停止/删除清理）、compact 在真实 resume 失败后的恢复；另有 Scholar 联网（Web 开启时）、本地 Scholar prompt、真实摘要、M2 19 个记忆案例（摘要/提取/更新/召回/隔离/冲突/预算），以及取消长驻命令、强杀恢复；并修复自动 project memory 泄漏与跨工作区 update 目标错误。
+112 个后端测试通过，1 个真实模型 Harness 集成测试默认跳过（按需启用，见下）。测试使用确定性的 fake CLI（CLI 回退）覆盖会话/Turn 执行、SSE 事件、多轮 resume、并发锁、取消与启动校正、原始日志、摘要阈值与失败、compact、事实提取/校验/去重/supersede/注入、作用域与角色过滤、别名召回、schema v11 非破坏迁移与旧 FTS 重建、备份与安全头；并新增 Memory 2.0：中文/混合 FTS、阈值/abstain、过期排除、聊天记住、收件箱、近似重复/冲突、合并/取代、来源确认、会话结束自动候选与 16 条确定性质量集；审批桥接测试覆盖允许/拒绝/always/超时/取消与规则匹配；运行面板测试覆盖启动/日志/停止、参数校验、归档工作区与删除时清理进程；Windows Job Object / taskkill 进程树清理测试覆盖取消与崩溃兜底的基础机制；指标测试覆盖空库、Turn/成本/工具/记忆聚合、过滤、错误隐私、rollups/timeseries、dashboard；提取作用域测试覆盖跨工作区/角色事实不进入 existing facts；Scholar Web 开关测试覆盖默认禁用与显式启用。Coding Harness 测试覆盖 Provider（OpenAI 兼容 SSE/非流式/错误/取消/配置）、配置与权限校验、四个工具的 Schema/版本并发/路径约束/原子写入/取消杀进程树、Agent Loop（工具回传、权限、迭代与上下文限制、Provider/工具异常、取消）、经 API 的后端切换与健康信息不泄漏 Key、自动调用 read/write/edit 与事件/SSE/原始日志/resume 历史、审批桥接（允许/拒绝/会话规则）、Turn 取消终止 bash 子进程树、上下文超限与配置错误；V2 测试覆盖生命周期非法转换、上下文压缩关键信息/配对/序列化与 `context_compacted` 事件、错误分类与模型瞬时重试追踪/部分输出不重试、工具重试幂等与非幂等边界、重复 `tool_call_id` 防重放、并发工具顺序与取消传播、重启后 pending 审批过期/已允许或拒绝决策复用/在途工具 `uncertain`/已成功结果复用。真实 SDK 验证了 T1–T9：T1–T6 核心闭环、真实网页审批（允许一次/拒绝/总是允许/规则复用/超时）、运行面板真实 dev server（启动/日志/停止/删除清理）、compact 在真实 resume 失败后的恢复；另有 Scholar 联网（Web 开启时）、本地 Scholar prompt、真实摘要、M2 19 个记忆案例（摘要/提取/更新/召回/隔离/冲突/预算），以及取消长驻命令、强杀恢复；并修复自动 project memory 泄漏与跨工作区 update 目标错误。
 
 真实模型 Harness 集成测试默认跳过；填入真实 Provider 配置后启用该用例：
 
@@ -308,6 +329,9 @@ $env:IRIS_HARNESS_MODEL = "gpt-4o-mini"
 - Coding Harness 的 `bash` 是真实 shell，不遵守文件工具的路径限制，也不受 OS 沙箱隔离；默认权限为 `ask`，仅运行可信工作区与任务；破坏性命令守卫只是模式匹配。
 - Coding Harness 的 `ask` 依赖运行中的 Iris 审批系统：审批不可用、被拒绝或超时都会按 fail closed 返回工具错误；审批记录与会话规则（`always`）与 Claude CLI 模式共用。
 - Coding Harness 的流式文本与 SDK 模式一样按约 60 字/0.1 秒聚合（不是逐 token），工具事件实时；`resume` 历史只包含之前成功 Turn 的用户消息与最终助手结果，不重放完整工具轨迹。
+- Coding Harness V2 重启恢复只覆盖满足条件的 `coding_harness` 活动 Turn（有效检查点、active Session、合法角色/档位/工作区）；检查点损坏或上下文超限会安全中断。崩溃时在途工具标为 `uncertain` 且不会自动重放，需要模型或用户在后续 Turn 中重新决策。
+- 模型重试只覆盖无部分输出的瞬时 Provider 错误；工具重试只覆盖声明幂等的工具（`read` / `write` 的指定错误码）或任何工具的 `spawn_failed`。`bash` 非幂等，普通失败不会重放；并发工具若写同一资源仍由模型/用户负责协调。
+- 上下文压缩中的工具摘要与历史摘要笔记是有损的；检查点保存压缩后的上下文与待执行批次，不保存 Provider 流中间态；状态转换、工具台账与模型追踪会随使用增长，需自行管理数据目录/保留策略。
 - Coding Harness 目前仅内置 `openai_compatible` Provider；配置通过环境变量在后端启动时读取，Web UI 暂不支持切换后端或编辑 Harness 权限，修改后需重启。
 - Coding Harness 真实模型集成测试需要手动设置 `IRIS_TEST_REAL_HARNESS=1` 与 Provider 环境变量，默认跳过。
 - 旧 tasks/runs/notes 数据不迁移、不展示；新模型从空开始。
@@ -344,6 +368,7 @@ data/           本地运行数据、原始日志、日志和备份（gitignored
 - Memory 2.0 验收：`docs/acceptance/memory-2.0.md`；决策：`docs/decisions/0010-memory-2.md`；方案调研：`docs/evaluation/memory-landscape.md`。
 - M4 Scholar 14 题盲评：`docs/evaluation/scholar-incremental.md`（Scholar 12 / Coding 2；暂不进入研究编排）。
 - M3 大盘验收：`docs/acceptance/m3-dashboard.md`；决策：`docs/decisions/0008-metrics-rollups-dashboard.md`。
+- Coding Harness V2 决策与验收：`docs/decisions/0011-coding-harness-v2.md`、`docs/acceptance/coding-harness-v2.md`。
 - Scholar 本地 prompt-first：`docs/decisions/0009-scholar-local-prompt.md`（Web 默认关闭，`IRIS_SCHOLAR_WEB=1` 开启）。
 - v7 之前的阶段路线归档：`docs/roadmap-history.md`。
 - Phase 1–3C 的 Task/Run/Note 工作台与 Mentor v0 已归档为只读旧数据，相关决策见 `docs/decisions/`。

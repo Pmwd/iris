@@ -282,6 +282,23 @@ async def stream_turn_events(
     )
 
 
+@router.get("/turns/{turn_id}/trace")
+def get_turn_trace(request: Request, turn_id: str) -> dict[str, Any]:
+    sessions = _sessions(request)
+    turn = sessions.get_turn(turn_id)
+    if not turn:
+        raise HTTPException(status_code=404, detail="turn not found")
+    harness_repo = request.app.state.harness_repo
+    approvals = request.app.state.approval_repo.list_for_turn(turn_id)
+    return {
+        "turn": turn,
+        "tool_calls": harness_repo.list_tool_calls(turn_id),
+        "model_calls": harness_repo.list_model_calls(turn_id),
+        "approvals": approvals,
+        "transitions": harness_repo.list_transitions_for_turn(turn_id),
+    }
+
+
 @router.get("/turns/{turn_id}/raw")
 def get_turn_raw(request: Request, turn_id: str) -> FileResponse:
     turn = _sessions(request).get_turn(turn_id)
